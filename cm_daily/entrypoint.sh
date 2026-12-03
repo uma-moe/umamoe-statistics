@@ -25,19 +25,15 @@ list_active_campaigns() {
 }
 
 run_freeze() {
-    for campaign in $(list_active_campaigns); do
-        if [ -n "${CM_STUDY_DATE:-}" ]; then
-            CM_DAILY_CAMPAIGN="$campaign" python -m cm_daily.daily_sequence --freeze-only --date "$CM_STUDY_DATE"
-        else
-            CM_DAILY_CAMPAIGN="$campaign" python -m cm_daily.daily_sequence --freeze-only
-        fi
-    done
+    if [ -n "${CM_STUDY_DATE:-}" ]; then
+        python -m cm_daily.daily_sequence --freeze-only --date "$CM_STUDY_DATE"
+    else
+        python -m cm_daily.daily_sequence --freeze-only
+    fi
 }
 
 run_drain() {
-    for campaign in $(list_active_campaigns); do
-        CM_DAILY_CAMPAIGN="$campaign" python -m cm_daily.daily_sequence --drain
-    done
+    python -m cm_daily.daily_sequence --drain
 }
 
 case "$MODE" in
@@ -56,13 +52,8 @@ case "$MODE" in
         run_drain
         ;;
     once)
-        for campaign in $(list_active_campaigns); do
-            if [ -n "${CM_STUDY_DATE:-}" ]; then
-                CM_DAILY_CAMPAIGN="$campaign" python -m cm_daily.daily_sequence --date "$CM_STUDY_DATE"
-            else
-                CM_DAILY_CAMPAIGN="$campaign" python -m cm_daily.daily_sequence
-            fi
-        done
+        run_freeze
+        run_drain
         ;;
     scheduled)
         last_freeze_date=""
