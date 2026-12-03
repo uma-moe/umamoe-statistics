@@ -14,12 +14,14 @@ on:
       deploy_services:
         description: Services to deploy via Docker Compose
         required: true
-        default: both
+        default: all
         type: choice
         options:
-          - both
+          - all
+          - simdata-api
           - team-stadium-stats
           - cm-daily
+          - both
           - none
       apply_schema:
         description: Apply idempotent cm_analytics PostgreSQL DDL on deploy
@@ -108,7 +110,7 @@ jobs:
       - name: Run Rust formatting and tests
         run: |
           cargo fmt --check
-          rustfmt --check --edition 2021 src/types/cli.rs src/types/resources.rs src/types/statistics.rs src/types/r2.rs
+          rustfmt --check --edition 2021 src/types/cli.rs src/types/resources.rs src/types/statistics.rs src/types/r2.rs src/types/simdata.rs
           cargo test --locked
 
       - name: Run cm_daily Python and Node tests
@@ -144,7 +146,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          deploy_services="${{ github.event.inputs.deploy_services || 'both' }}"
+          deploy_services="${{ github.event.inputs.deploy_services || 'all' }}"
           apply_schema="${{ github.event.inputs.apply_schema || 'true' }}"
           run_statistics_now="${{ github.event.inputs.run_statistics_now || 'false' }}"
           dataset_version="${{ github.event.inputs.dataset_version || '' }}"
@@ -221,6 +223,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm --entrypoint umamoe-statistics-generator "${{ steps.meta.outputs.stats_image }}" --help >/dev/null
+          docker run --rm --entrypoint umamoe-simdata-api "${{ steps.meta.outputs.stats_image }}" --help >/dev/null
           docker run --rm --entrypoint "" "${{ steps.meta.outputs.cm_image }}" sh -c \
             "python -m unittest discover -s /app/cm_daily/tests -p 'test_*.py' -v && node --test /app/cm_daily/tests/simdata-skill-build-counts.test.mjs"
 
@@ -322,6 +325,7 @@ jobs:
           CM_ONE_SHOT: ${{ needs.build.outputs.cm_one_shot }}
           DATABASE_URL: ${{ secrets.ANALYTICS_DATABASE_URL || secrets.DATABASE_URL }}
           CM_DATABASE_URL: ${{ secrets.CM_DATABASE_URL || secrets.ANALYTICS_DATABASE_URL || secrets.DATABASE_URL }}
+          SIMDATA_DATABASE_URL: ${{ secrets.SIMDATA_DATABASE_URL }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID || secrets.R2_COMPANION_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY || secrets.R2_COMPANION_SECRET_ACCESS_KEY }}
@@ -342,6 +346,9 @@ jobs:
           {
             printf 'DATABASE_URL=%s\n' "$DATABASE_URL"
             printf 'CM_DATABASE_URL=%s\n' "$CM_DATABASE_URL"
+            if [[ -n "${SIMDATA_DATABASE_URL:-}" ]]; then
+              printf 'SIMDATA_DATABASE_URL=%s\n' "$SIMDATA_DATABASE_URL"
+            fi
             if [[ -n "${R2_ACCESS_KEY_ID:-}" ]] && [[ -n "${R2_SECRET_ACCESS_KEY:-}" ]]; then
               printf 'R2_ENDPOINT=%s\n' "${R2_ENDPOINT:-https://745c47c02cb232e8db4d925315151b26.r2.cloudflarestorage.com}"
               printf 'R2_ACCESS_KEY_ID=%s\n' "$R2_ACCESS_KEY_ID"
@@ -419,10 +426,13 @@ jobs:
           fi
 
           case "$DEPLOY_SERVICES" in
+            all)
+              services=(team-stadium-stats cm-daily simdata-api)
+              ;;
             both)
               services=(team-stadium-stats cm-daily)
               ;;
-            team-stadium-stats|cm-daily)
+            team-stadium-stats|cm-daily|simdata-api)
               services=("$DEPLOY_SERVICES")
               ;;
             *)
@@ -457,6 +467,9 @@ jobs:
               echo "Container $cname exited after startup." >&2
               docker logs --tail 50 "$cname" >&2 || true
               exit 1
+            fi
+            if [[ "$svc" == "simdata-api" ]]; then
+              docker exec "$cname" /usr/local/bin/umamoe-simdata-api --healthcheck
             fi
             docker logs --tail 25 "$cname" || true
           done
