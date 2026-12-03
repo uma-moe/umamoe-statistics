@@ -5,7 +5,7 @@ SQLite schedules/results are ephemeral; compact daily datasets are permanent.
 """
 from __future__ import annotations
 import argparse, contextlib, datetime as dt, gzip, hashlib, json, os, pathlib, re
-import secrets, shutil, sqlite3, subprocess, time, tempfile
+import secrets, shutil, signal, sqlite3, subprocess, time, tempfile
 import psycopg2
 from psycopg2.extras import Json, execute_values
 
@@ -42,6 +42,43 @@ def final_exclusion_reason(reason,campaign=None):
  return reason=='95% interval separated from leader by more than 1 percentage point' or (
   _campaign_num(campaign) >= 21 and reason in (ZERO_WIN_REASON,WEAK_POOL_REASON))
 class TerminalFailure(RuntimeError):pass
+class GracefulShutdown(BaseException):pass
+_shutdown_signal=None
+def is_signal_exit(returncode): return returncode<0 or returncode in (130,137,143)
+def _install_signal_handlers():
+ global _shutdown_signal
+ _shutdown_signal=None
+ def _handle(signum,_frame):
+  global _shutdown_signal
+  _shutdown_signal=signum
+  raise GracefulShutdown(signum)
+ for name in ('SIGTERM','SIGINT'):
+  sig=getattr(signal,name,None)
+  if sig is not None:signal.signal(sig,_handle)
+def _run_subprocess(cmd,*,cwd=None,env=None):
+ proc=subprocess.Popen(cmd,cwd=cwd,env=env)
+ try:
+  rc=proc.wait()
+ except BaseException:
+  if proc.poll() is None:
+   try:proc.terminate()
+   except OSError:pass
+   try:proc.wait(timeout=15)
+   except subprocess.TimeoutExpired:
+    proc.kill();proc.wait()
+  raise
+ if rc!=0:
+  if _shutdown_signal is not None or is_signal_exit(rc):
+   raise GracefulShutdown(_shutdown_signal or rc)
+  raise subprocess.CalledProcessError(rc,cmd)
+def _clean_stale_partials(folder):
+ folder=pathlib.Path(folder)
+ if not folder.exists():return 0
+ removed=0
+ for path in folder.rglob('*'):
+  if not path.is_symlink() and path.is_file() and (path.name.endswith('.partial') or '.tmp-' in path.name):
+   path.unlink(missing_ok=True);removed+=1
+ return removed
 def read(p): return json.loads(pathlib.Path(p).read_text(encoding='utf-8'))
 def write(p,v):
  p=pathlib.Path(p);p.parent.mkdir(parents=True,exist_ok=True)
@@ -60,7 +97,7 @@ def activate_cm20_snapshot(cursor,snapshot_id):
  cursor.execute(f"UPDATE simulation_snapshots SET enabled=(snapshot_id=%s) WHERE public_metadata->>'cmId'='{CAMPAIGN}' AND enabled IS DISTINCT FROM (snapshot_id=%s)",(snapshot_id,snapshot_id))
 def connect():
  dsn = os.environ.get('CM_DATABASE_URL') or os.environ.get('CM20_DATABASE_URL') or os.environ['DATABASE_URL']
- return psycopg2.connect(dsn,application_name=CAMPAIGN+'-daily',options="-c search_path=cm_analytics,public")
+ return psycopg2.connect(dsn,application_name=CAMPAIGN+'-daily',options="-c search_path=cm_analytics,public",keepalives=1,keepalives_idle=30,keepalives_interval=10,keepalives_count=3)
 def policy_hash(resource_sha=None):
  sha = resource_sha or os.environ.get('CM_RESOURCE_BUNDLE_SHA256') or ''
  if not sha and os.environ.get('CM_RESOURCES_DIR'):
@@ -93,7 +130,7 @@ def run(script,args=(),**env):
  target = tools / script
  if not target.exists():
   target = HERE / script
- subprocess.run([NODE,str(target),*map(str,args)],cwd=PKG_ROOT,env={**os.environ,**campaign_environment(CAMPAIGN),**{k:str(v) for k,v in env.items()}},check=True)
+ _run_subprocess([NODE,str(target),*map(str,args)],cwd=PKG_ROOT,env={**os.environ,**campaign_environment(CAMPAIGN),**{k:str(v) for k,v in env.items()}})
 def safe_workspace(p):
  p=pathlib.Path(p).resolve()
  if not p.is_relative_to(STATE_ROOT/'runs') or p==STATE_ROOT/'runs':raise ValueError('Unsafe workspace')
@@ -901,6 +938,7 @@ def cleanup_remote(state):
 
 def build_skill_assets(db,root,full,output,state):
  """Build and attach the complete skill corpus before archive/publication."""
+ _clean_stale_partials(output)
  snapshot=read(output/'manifest.json')['snapshots'][0];sid=snapshot['snapshotId']
  validation=read(output/'validation.json');skills=output/'skills.private';ready=skills/'ready.private.json'
  attached=output/'data'/sid/'skills'/'overview.json.gz'
@@ -908,10 +946,12 @@ def build_skill_assets(db,root,full,output,state):
   'SIMDATA_SKILL_OUTPUT':str(skills),'SIMDATA_CM_ID':CAMPAIGN,'BACKFILL_SNAPSHOT_ID':sid,
   'SIMDATA_SKILL_DECODER_DIR':str(root/'provenance'),
   'PYTHONPATH':str(root/'provenance')+os.pathsep+str(PKG_ROOT)+os.pathsep+os.environ.get('PYTHONPATH','')}
+ aggregator=(root/'provenance'/'aggregate-snapshot-skills.py') if os.environ.get('CM_USE_FROZEN_SKILL_AGGREGATOR')=='1' else (PKG_ROOT/'aggregate_skills.py')
+ if not aggregator.exists():aggregator=root/'provenance'/'aggregate-snapshot-skills.py'
  if not ready.exists():
-  subprocess.run([os.environ.get('CM20_PYTHON',os.sys.executable),'-u',str(root/'provenance'/'aggregate-snapshot-skills.py')],cwd=PKG_ROOT,env=env,check=True)
+  _run_subprocess([os.environ.get('CM20_PYTHON',os.sys.executable),'-u',str(aggregator)],cwd=PKG_ROOT,env=env)
  if not (attached.exists() and snapshot.get('skillAnalysis')):
-  subprocess.run([NODE,str(root/'provenance'/'tools'/'finalize-simdata-skill-assets.mjs')],cwd=PKG_ROOT,env={**env,'SIMDATA_PREVIEW_ROOT':str(output),'SIMDATA_SKILL_ROOT':str(skills)},check=True)
+  _run_subprocess([NODE,str(root/'provenance'/'tools'/'finalize-simdata-skill-assets.mjs')],cwd=PKG_ROOT,env={**env,'SIMDATA_PREVIEW_ROOT':str(output),'SIMDATA_SKILL_ROOT':str(skills)})
   snapshot=read(output/'manifest.json')['snapshots'][0]
  info=read(ready)
  assert snapshot.get('skillAnalysis',{}).get('schemaVersion')==2
@@ -994,11 +1034,13 @@ def process(db,date,prepare_only=False,preview=False):
   if (root/'engine-changes.json').exists():
    state['engineChanges']=read(root/'engine-changes.json');save(db,state)
   output=root/'snapshot'
+  _clean_stale_partials(output)
   if not (output/'validation.json').exists():
    env={**os.environ,**campaign_environment(CAMPAIGN),'CM20_RESULT_ROOT':str(full),'CM20_OUTPUT_ROOT':str(output),'CM20_SNAPSHOT_ID':CAMPAIGN+'-'+date,'CM20_STUDY_DATE':date,'CM20_SNAPSHOT_LABEL':CAMPAIGN.upper()+' · '+date+' · 10 million races'}
-   subprocess.run([os.environ.get('CM20_PYTHON',os.sys.executable),'-u',str(root/'provenance'/'tools'/'build-cm20-local-preview.py')],cwd=PKG_ROOT,env=env,check=True)
-   run('finalize-cm20-local-preview.mjs',CM20_OUTPUT_ROOT=output,CM20_RESULT_ROOT=full)
+   _run_subprocess([os.environ.get('CM20_PYTHON',os.sys.executable),'-u',str(root/'provenance'/'tools'/'build-cm20-local-preview.py')],cwd=PKG_ROOT,env=env)
+  run('finalize-cm20-local-preview.mjs',CM20_OUTPUT_ROOT=output,CM20_RESULT_ROOT=full)
   build_skill_assets(db,root,full,output,state)
+  _clean_stale_partials(output)
   if state.get('publicationMode')!='preview' and not (output/'archive.json').exists():archive(output,state)
   if state.get('publicationMode')=='preview':
    priors=publish(db,root,output,state,final_status,dry_run=True)
@@ -1026,6 +1068,7 @@ def process(db,date,prepare_only=False,preview=False):
  print(json.dumps({'date':date,'complete':True,'intermediatesCleaned':True}),flush=True)
 
 def main():
+ _install_signal_handlers()
  parser=argparse.ArgumentParser();parser.add_argument('--date');parser.add_argument('--prepare-only',action='store_true');parser.add_argument('--preview',action='store_true');parser.add_argument('--cutoff')
  mode=parser.add_mutually_exclusive_group();mode.add_argument('--freeze-only',action='store_true');mode.add_argument('--drain',action='store_true');args=parser.parse_args()
  if args.preview:assert args.date and not args.drain and not args.freeze_only,'Preview requires an explicit date and manual execution'
@@ -1036,7 +1079,14 @@ def main():
  with contextlib.closing(connect()) as db:
   db.autocommit=True
   with db.cursor() as c:
-   c.execute('SELECT pg_try_advisory_lock(%s,%s)',(CONFIG['event_id'],801 if args.freeze_only else 800));assert c.fetchone()[0],'Daily job already running'
+   lock_key=801 if args.freeze_only else 800
+   deadline=time.monotonic()+15.0
+   while True:
+    c.execute('SELECT pg_try_advisory_lock(%s,%s)',(CONFIG['event_id'],lock_key))
+    if c.fetchone()[0]:break
+    if _shutdown_signal is not None:raise GracefulShutdown(_shutdown_signal)
+    if time.monotonic()>=deadline:raise AssertionError('Daily job already running')
+    time.sleep(1.0)
    if args.drain or (not args.date and not args.freeze_only):
     c.execute("SELECT study_date::text FROM cm_daily_runs WHERE campaign_id=%s AND state->>'phase' NOT IN ('complete','failed','preview-ready') AND COALESCE(state->>'publicationMode','live')!='preview' ORDER BY study_date LIMIT 1",(CAMPAIGN,));unfinished=c.fetchone()
     if unfinished:date=unfinished[0]
@@ -1051,8 +1101,16 @@ def main():
      except Exception as error:
       db.rollback()
       print(json.dumps({'catalogueRetentionDeferred':True,'error':str(error)}),flush=True)
+  except (GracefulShutdown,KeyboardInterrupt) as sig_err:
+   db.rollback()
+   sig=sig_err.args[0] if isinstance(sig_err,GracefulShutdown) and sig_err.args else (_shutdown_signal or signal.SIGINT)
+   print(json.dumps({'date':date,'interrupted':True,'resumable':True,'signal':sig,'previousSnapshotRetained':True}),flush=True)
+   raise SystemExit(143 if sig==getattr(signal,'SIGTERM',15) else 130)
   except (TerminalFailure,AssertionError,subprocess.CalledProcessError) as error:
    db.rollback()
+   if _shutdown_signal is not None or (isinstance(error,subprocess.CalledProcessError) and is_signal_exit(error.returncode)):
+    print(json.dumps({'date':date,'interrupted':True,'resumable':True,'returncode':getattr(error,'returncode',None),'previousSnapshotRetained':True}),flush=True)
+    raise SystemExit(143)
    with db.cursor() as c:
     c.execute('SELECT state FROM cm_daily_runs WHERE campaign_id=%s AND study_date=%s',(CAMPAIGN,date));row=c.fetchone()
    if row:

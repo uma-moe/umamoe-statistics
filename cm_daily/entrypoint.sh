@@ -5,16 +5,31 @@ MODE="${CM_RUN_MODE:-scheduled}"
 FREEZE_UTC_HOUR="${CM_FREEZE_UTC_HOUR:-8}"
 DRAIN_INTERVAL_SECONDS="${CM_DRAIN_INTERVAL_SECONDS:-300}"
 STOPPED=0
-SLEEP_PID=""
+ACTIVE_PID=""
 
 handle_signal() {
     STOPPED=1
-    if [ -n "$SLEEP_PID" ]; then
-        kill "$SLEEP_PID" 2>/dev/null || true
+    if [ -n "$ACTIVE_PID" ]; then
+        kill -TERM "$ACTIVE_PID" 2>/dev/null || true
     fi
 }
 
 trap handle_signal INT TERM
+
+run_interruptible() {
+    "$@" &
+    ACTIVE_PID="$!"
+    rc=0
+    while true; do
+        wait "$ACTIVE_PID" && rc=0 || rc=$?
+        if [ "$STOPPED" -eq 1 ] && kill -0 "$ACTIVE_PID" 2>/dev/null; then
+            continue
+        fi
+        break
+    done
+    ACTIVE_PID=""
+    return "$rc"
+}
 
 list_active_campaigns() {
     if [ -n "${CM_DAILY_CAMPAIGN:-}" ]; then
@@ -26,14 +41,14 @@ list_active_campaigns() {
 
 run_freeze() {
     if [ -n "${CM_STUDY_DATE:-}" ]; then
-        python -m cm_daily.daily_sequence --freeze-only --date "$CM_STUDY_DATE"
+        run_interruptible python -m cm_daily.daily_sequence --freeze-only --date "$CM_STUDY_DATE"
     else
-        python -m cm_daily.daily_sequence --freeze-only
+        run_interruptible python -m cm_daily.daily_sequence --freeze-only
     fi
 }
 
 run_drain() {
-    python -m cm_daily.daily_sequence --drain
+    run_interruptible python -m cm_daily.daily_sequence --drain
 }
 
 case "$MODE" in
@@ -42,7 +57,10 @@ case "$MODE" in
         ;;
     ingest-only)
         for campaign in $(list_active_campaigns); do
-            python -m cm_daily.lobby_ingest --campaign "$campaign"
+            run_interruptible python -m cm_daily.lobby_ingest --campaign "$campaign"
+            if [ "$STOPPED" -eq 1 ]; then
+                exit 0
+            fi
         done
         ;;
     freeze)
@@ -53,6 +71,9 @@ case "$MODE" in
         ;;
     once)
         run_freeze
+        if [ "$STOPPED" -eq 1 ]; then
+            exit 0
+        fi
         run_drain
         ;;
     scheduled)
@@ -63,7 +84,7 @@ case "$MODE" in
             if [ "$utc_hour" -ge "$FREEZE_UTC_HOUR" ] && [ "$last_freeze_date" != "$utc_date" ]; then
                 if run_freeze; then
                     last_freeze_date="$utc_date"
-                else
+                elif [ "$STOPPED" -eq 0 ]; then
                     echo "{\"phase\":\"scheduled-freeze-error\",\"date\":\"$utc_date\"}" >&2
                 fi
             fi
@@ -71,15 +92,14 @@ case "$MODE" in
                 break
             fi
             if ! run_drain; then
-                echo "{\"phase\":\"scheduled-drain-error\",\"date\":\"$utc_date\"}" >&2
+                if [ "$STOPPED" -eq 0 ]; then
+                    echo "{\"phase\":\"scheduled-drain-error\",\"date\":\"$utc_date\"}" >&2
+                fi
             fi
             if [ "$STOPPED" -eq 1 ]; then
                 break
             fi
-            sleep "$DRAIN_INTERVAL_SECONDS" &
-            SLEEP_PID="$!"
-            wait "$SLEEP_PID" || true
-            SLEEP_PID=""
+            run_interruptible sleep "$DRAIN_INTERVAL_SECONDS" || true
         done
         ;;
     *)

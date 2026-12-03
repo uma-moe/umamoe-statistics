@@ -7,8 +7,10 @@ import datetime as dt
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
+import time
 import psycopg2
 
 try:
@@ -17,11 +19,72 @@ except ImportError:
     from campaigns import active_campaigns, campaign_environment
 
 
+class _GracefulExit(BaseException):
+    pass
+
+
+_shutdown_signal: int | None = None
+
+
+def _install_signal_handlers() -> None:
+    global _shutdown_signal
+    _shutdown_signal = None
+
+    def _handle(signum, _frame):
+        global _shutdown_signal
+        _shutdown_signal = signum
+        raise _GracefulExit(signum)
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            signal.signal(sig, _handle)
+
+
+def acquire_advisory_lock(
+    cursor,
+    key1: int,
+    key2: int,
+    *,
+    timeout_seconds: float = 15.0,
+    poll_interval: float = 1.0,
+    stop_requested=None,
+) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    while True:
+        cursor.execute("SELECT pg_try_advisory_lock(%s, %s)", (key1, key2))
+        row = cursor.fetchone()
+        if row and row[0]:
+            return True
+        if stop_requested and stop_requested():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(poll_interval, remaining))
+
+
 def run_campaign(campaign: str, date: str, freeze: bool = False) -> None:
     args = [sys.executable, "-u", str(pathlib.Path(__file__).with_name("pipeline.py")), "--date", date]
     if freeze:
         args.append("--freeze-only")
-    subprocess.run(args, env={**os.environ, **campaign_environment(campaign)}, check=True)
+    proc = subprocess.Popen(args, env={**os.environ, **campaign_environment(campaign)})
+    try:
+        rc = proc.wait()
+    except BaseException:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        raise
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, args)
 
 
 def next_run(rows: list[tuple[str, str, str]], campaigns: list[str]) -> tuple[str, str] | None:
@@ -44,12 +107,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     mode.add_argument("--freeze-only", action="store_true")
     mode.add_argument("--drain", action="store_true")
     parser.add_argument("--date")
-    parser.add_argument("--campaigns", help="Comma-separated campaign IDs (default: CM_DAILY_CAMPAIGN or enabled in campaigns.json)")
+    parser.add_argument(
+        "--campaigns",
+        help="Comma-separated campaign IDs (default: CM_DAILY_CAMPAIGN or enabled in campaigns.json)",
+    )
     return parser.parse_args(argv)
 
 
 def main() -> None:
     args = parse_args()
+    _install_signal_handlers()
 
     selected_campaigns = args.campaigns or os.environ.get("CM_DAILY_CAMPAIGN")
     campaigns = active_campaigns(selected_campaigns)
@@ -66,11 +133,27 @@ def main() -> None:
     if not dsn:
         raise RuntimeError("Set CM_DATABASE_URL or DATABASE_URL")
 
-    with contextlib.closing(psycopg2.connect(dsn, application_name="cm-daily-sequence", options="-c search_path=cm_analytics,public")) as db:
+    with contextlib.closing(
+        psycopg2.connect(
+            dsn,
+            application_name="cm-daily-sequence",
+            options="-c search_path=cm_analytics,public",
+            keepalives=1,
+            keepalives_idle=30,
+            keepalives_interval=10,
+            keepalives_count=3,
+        )
+    ) as db:
         db.autocommit = True
         with db.cursor() as c:
-            c.execute("SELECT pg_try_advisory_lock(800023, %s)", (802 if args.freeze_only else 803,))
-            if not c.fetchone()[0]:
+            if not acquire_advisory_lock(
+                c,
+                800023,
+                802 if args.freeze_only else 803,
+                stop_requested=lambda: _shutdown_signal is not None,
+            ):
+                if _shutdown_signal is not None:
+                    sys.exit(128 + _shutdown_signal)
                 return
 
         if args.freeze_only:
@@ -107,5 +190,9 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
+    except (_GracefulExit, KeyboardInterrupt):
+        sys.exit(128 + (_shutdown_signal or getattr(signal, "SIGINT", 2)))
     except subprocess.CalledProcessError as error:
+        if _shutdown_signal is not None:
+            sys.exit(128 + _shutdown_signal)
         sys.exit(error.returncode)

@@ -10,6 +10,7 @@ import multiprocessing
 import os
 import pathlib
 import queue
+import signal
 import sqlite3
 import struct
 import sys
@@ -55,9 +56,13 @@ def _resolve_workers() -> tuple[int, bool]:
 def _export_gzip_json(path: pathlib.Path, payload: dict) -> None:
     data = json.dumps(payload, separators=(",", ":")).encode()
     target = path.with_name(f"{path.name}.partial")
-    with gzip.open(target, "wb", compresslevel=9) as handle:
-        handle.write(data)
-    target.replace(path)
+    try:
+        with gzip.open(target, "wb", compresslevel=9) as handle:
+            handle.write(data)
+        target.replace(path)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
 
 
 def _partition_ranges(min_id: int, max_id: int, workers: int) -> list[tuple[int, int]]:
@@ -520,6 +525,13 @@ def _run_parallel(
 
 
 def main() -> None:
+    def _handle_term(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    sigterm = getattr(signal, "SIGTERM", None)
+    if sigterm is not None:
+        signal.signal(sigterm, _handle_term)
+
     root = p.safe_workspace(
         pathlib.Path(os.environ.get("BACKFILL_ROOT", p.STATE_ROOT / "runs" / "backfill-cm16-post-20260918"))
     )
