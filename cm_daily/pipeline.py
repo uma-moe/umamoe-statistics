@@ -436,13 +436,13 @@ def sync_final_benches(cursor,campaign,priors):
  if not rows:return {'known':0,'snapshotRows':0}
  cursor.execute('CREATE TEMP TABLE cm_final_exclusions(viewer_id text,signature text,bench_date date,reason text,evidence jsonb) ON COMMIT DROP')
  execute_values(cursor,'INSERT INTO cm_final_exclusions VALUES %s',rows,page_size=500)
- eligibility_changed='(NOT k.is_benched OR k.reason IS DISTINCT FROM e.reason)' if campaign in ('cm21','cm22') else 'NOT k.is_benched'
+ eligibility_changed='(NOT k.is_benched OR k.reason IS DISTINCT FROM e.reason)' if _campaign_num(campaign)>=21 else 'NOT k.is_benched'
  cursor.execute(f'''UPDATE cm_known_teams k SET is_benched=true,benched_at=e.bench_date,
   reason=e.reason,evidence=e.evidence,updated_at=now() FROM cm_final_exclusions e
   WHERE k.campaign_id=%s AND k.viewer_id=e.viewer_id AND k.signature=e.signature AND {eligibility_changed}''',(campaign,))
  changed=cursor.rowcount
  conflict=('DO UPDATE SET benched_at=excluded.benched_at,reason=excluded.reason,evidence=excluded.evidence,team_data=excluded.team_data,builds_data=excluded.builds_data,updated_at=now()'
-           if campaign in ('cm21','cm22') else 'DO NOTHING')
+           if _campaign_num(campaign)>=21 else 'DO NOTHING')
  cursor.execute(f'''INSERT INTO cm_benched_teams(campaign_id,viewer_id,signature,benched_at,reason,evidence,team_data,builds_data)
   SELECT k.campaign_id,k.viewer_id,k.signature,k.benched_at,k.reason,k.evidence,k.team_data,k.builds_data
   FROM cm_known_teams k JOIN cm_final_exclusions e ON e.viewer_id=k.viewer_id AND e.signature=k.signature

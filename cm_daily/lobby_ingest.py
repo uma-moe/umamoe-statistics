@@ -4,12 +4,14 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import hashlib
+import itertools
 import json
 import os
 import pathlib
 import shutil
 import sqlite3
 import tempfile
+import time
 from psycopg2.extras import Json, execute_values
 
 try:
@@ -106,18 +108,31 @@ def validate_capture(capture: dict, campaign: str) -> tuple[str, dt.datetime]:
     return owner, captured
 
 
-def _snapshot_lobby_sqlite(src: pathlib.Path, tmp_dir: pathlib.Path) -> pathlib.Path:
-    """Copy lobby.sqlite locally so CIFS/Roombot locks never block or get blocked."""
+def _snapshot_lobby_sqlite(src: pathlib.Path, tmp_dir: pathlib.Path, attempts: int = 5, retry_delay: float = 1.5) -> pathlib.Path:
+    """Stream-copy lobby.sqlite locally with PRAGMA quick_check retries to handle concurrent Roombot writes on CIFS."""
     dst = tmp_dir / "lobby.sqlite"
-    try:
-        src_uri = f"{src.resolve().as_uri()}?mode=ro"
-        with contextlib.closing(sqlite3.connect(src_uri, uri=True, timeout=10)) as src_db:
-            with contextlib.closing(sqlite3.connect(dst)) as dst_db:
-                src_db.backup(dst_db)
-        return dst
-    except sqlite3.Error:
-        shutil.copy2(src, dst)
-        return dst
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            with src.open("rb") as src_f, dst.open("wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f, 4 * 1024 * 1024)
+            for suffix in ("-wal", "-shm"):
+                sidecar = src.with_name(src.name + suffix)
+                if sidecar.exists():
+                    shutil.copy2(sidecar, dst.with_name(dst.name + suffix))
+                else:
+                    dst.with_name(dst.name + suffix).unlink(missing_ok=True)
+            dst_uri = f"{dst.resolve().as_uri()}?mode=ro"
+            with contextlib.closing(sqlite3.connect(dst_uri, uri=True)) as conn:
+                check = conn.execute("PRAGMA quick_check").fetchone()
+                if not check or check[0] != "ok":
+                    raise sqlite3.DatabaseError(f"PRAGMA quick_check failed: {check!r}")
+            return dst
+        except (sqlite3.DatabaseError, OSError) as exc:
+            last_error = exc
+            if attempt < attempts:
+                time.sleep(retry_delay)
+    raise RuntimeError(f"Failed to snapshot readable lobby.sqlite from {src} after {attempts} attempts: {last_error}") from last_error
 
 
 def extract_captures_from_sqlite(
@@ -134,92 +149,82 @@ def extract_captures_from_sqlite(
     cutoff_unix = int(cutoff_dt.timestamp())
 
     records: list[tuple] = []
+    seen_shas: set[str] = set()
     skipped_invalid = 0
 
     with tempfile.TemporaryDirectory(prefix="lobby-ingest-") as tmp:
         local_db = _snapshot_lobby_sqlite(lobby_db_path, pathlib.Path(tmp))
         local_uri = f"{local_db.resolve().as_uri()}?mode=ro"
         with contextlib.closing(sqlite3.connect(local_uri, uri=True)) as conn:
-            rooms = conn.execute(
+            cursor = conn.execute(
                 """
-                SELECT room_id, last_read_at, room_info
-                FROM rooms
-                WHERE race_instance_id = ?
-                  AND season = ?
-                  AND weather = ?
-                  AND ground_condition = ?
-                  AND entry_num = 9
-                  AND last_read_at <= ?
-                ORDER BY room_id
+                SELECT r.room_id, r.last_read_at, r.room_info,
+                       u.viewer_id, u.last_read_at, u.user_info,
+                       e.trained_chara_id, e.trained_chara
+                FROM rooms r
+                JOIN room_users u
+                  ON u.room_id = r.room_id AND u.last_read_at <= ?
+                JOIN room_entries e
+                  ON e.room_id = u.room_id AND e.viewer_id = u.viewer_id AND e.last_read_at = u.last_read_at
+                WHERE r.race_instance_id = ?
+                  AND r.season = ?
+                  AND r.weather = ?
+                  AND r.ground_condition = ?
+                  AND r.entry_num = 9
+                  AND r.last_read_at <= ?
+                ORDER BY r.room_id, u.viewer_id, e.trained_chara_id
                 """,
-                (cfg["event_id"], cfg["season"], cfg["weather"], cfg["ground"], cutoff_unix),
-            ).fetchall()
-
-            for room_id, room_read_at, room_info_raw in rooms:
+                (cutoff_unix, cfg["event_id"], cfg["season"], cfg["weather"], cfg["ground"], cutoff_unix),
+            )
+            for (room_id, viewer_id), group_iter in itertools.groupby(cursor, key=lambda row: (row[0], row[3])):
+                group = list(group_iter)
+                if len(group) != 3:
+                    continue
+                _, room_read_at, room_info_raw, _, user_read_at, user_info_raw, _, _ = group[0]
                 room_info = json.loads(room_info_raw)
-                users = conn.execute(
-                    """
-                    SELECT viewer_id, last_read_at, user_info
-                    FROM room_users
-                    WHERE room_id = ? AND last_read_at <= ?
-                    ORDER BY viewer_id
-                    """,
-                    (room_id, cutoff_unix),
-                ).fetchall()
+                trained_ids = [int(row[6]) for row in group]
+                charas = [json.loads(row[7]) for row in group]
+                read_ts = int(user_read_at or room_read_at)
+                collected_dt = dt.datetime.fromtimestamp(read_ts, tz=dt.UTC)
+                user_info = json.loads(user_info_raw)
+                owner_obj = {**user_info, "viewer_id": int(viewer_id)}
+                capture = {
+                    "campaign_id": campaign,
+                    "collected_at": collected_dt.isoformat().replace("+00:00", "Z"),
+                    "room_info": room_info,
+                    "owner": owner_obj,
+                    "team_key": {
+                        "owner_viewer_id": int(viewer_id),
+                        "owner_trained_chara_ids": trained_ids,
+                    },
+                    "room_user_detail": {
+                        "viewer_id": int(viewer_id),
+                        "trained_chara_array": charas,
+                    },
+                }
+                try:
+                    owner_key, captured_dt = validate_capture(capture, campaign)
+                except (ValueError, KeyError, TypeError):
+                    skipped_invalid += 1
+                    continue
 
-                for viewer_id, user_read_at, user_info_raw in users:
-                    entries = conn.execute(
-                        """
-                        SELECT trained_chara_id, trained_chara
-                        FROM room_entries
-                        WHERE room_id = ? AND viewer_id = ? AND last_read_at = ?
-                        ORDER BY trained_chara_id
-                        """,
-                        (room_id, viewer_id, user_read_at),
-                    ).fetchall()
-                    if len(entries) != 3:
-                        continue
-
-                    trained_ids = [int(row[0]) for row in entries]
-                    charas = [json.loads(row[1]) for row in entries]
-                    read_ts = int(user_read_at or room_read_at)
-                    collected_dt = dt.datetime.fromtimestamp(read_ts, tz=dt.UTC)
-                    user_info = json.loads(user_info_raw)
-                    owner_obj = {**user_info, "viewer_id": int(viewer_id)}
-                    capture = {
-                        "campaign_id": campaign,
-                        "collected_at": collected_dt.isoformat().replace("+00:00", "Z"),
-                        "room_info": room_info,
-                        "owner": owner_obj,
-                        "team_key": {
-                            "owner_viewer_id": int(viewer_id),
-                            "owner_trained_chara_ids": trained_ids,
-                        },
-                        "room_user_detail": {
-                            "viewer_id": int(viewer_id),
-                            "trained_chara_array": charas,
-                        },
-                    }
-                    try:
-                        owner_key, captured_dt = validate_capture(capture, campaign)
-                    except (ValueError, KeyError, TypeError):
-                        skipped_invalid += 1
-                        continue
-
-                    canonical = json.dumps(capture, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-                    sha = hashlib.sha256(canonical).hexdigest()
-                    source_name = f"roombots/{slug}/lobby.sqlite#room:{room_id}:viewer:{viewer_id}"
-                    records.append(
-                        (
-                            int(cfg["event_id"]),
-                            sha,
-                            owner_key,
-                            captured_dt,
-                            source_name,
-                            Json(capture),
-                            captured_dt,
-                        )
+                canonical = json.dumps(capture, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                sha = hashlib.sha256(canonical).hexdigest()
+                if sha in seen_shas:
+                    continue
+                seen_shas.add(sha)
+                source_name = f"roombots/{slug}/lobby.sqlite#room:{room_id}:viewer:{viewer_id}"
+                records.append(
+                    (
+                        int(cfg["event_id"]),
+                        sha,
+                        owner_key,
+                        captured_dt,
+                        source_name,
+                        Json(capture),
+                        captured_dt,
                     )
+                )
 
     return records, skipped_invalid
 

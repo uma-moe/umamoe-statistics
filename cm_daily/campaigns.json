@@ -49,6 +49,42 @@
     "distance": "Mile",
     "conditions": "Soft ground · Snow · Winter · Great mood",
     "cutoff_at_start": true,
+    "enabled": false
+  },
+  "cm23": {
+    "cm_slug": "cm23",
+    "event_id": 800005,
+    "course_id": 10504,
+    "season": 5,
+    "weather": 1,
+    "ground": 1,
+    "ground_name": "good",
+    "distance_index": 2,
+    "surface_index": 0,
+    "surface": "Turf",
+    "start": "2026-12-02",
+    "course": "CM23 · Nakayama 2,000 m · Turf",
+    "distance": "Medium",
+    "conditions": "Firm ground · Sunny · Spring · Great mood",
+    "cutoff_at_start": true,
     "enabled": true
+  },
+  "cm24": {
+    "cm_slug": "cm24",
+    "event_id": 800006,
+    "course_id": 10811,
+    "season": 1,
+    "weather": 1,
+    "ground": 1,
+    "ground_name": "good",
+    "distance_index": 3,
+    "surface_index": 0,
+    "surface": "Turf",
+    "start": "2026-11-24",
+    "course": "CM24 · Kyoto 3,200 m · Turf",
+    "distance": "Long",
+    "conditions": "Firm ground · Sunny · Spring · Great mood",
+    "cutoff_at_start": true,
+    "enabled": false
   }
 }

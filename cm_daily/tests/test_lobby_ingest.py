@@ -165,19 +165,42 @@ def _create_roombot_db(path: pathlib.Path, campaign: str) -> None:
 
 class LobbyIngestTests(unittest.TestCase):
     def test_extracts_valid_3_uma_captures_up_to_cutoff_and_filters_stale_entries(self):
+        for campaign in ("cm22", "cm23"):
+            with tempfile.TemporaryDirectory() as tmp:
+                db_path = pathlib.Path(tmp) / "lobby.sqlite"
+                _create_roombot_db(db_path, campaign)
+                records, skipped = lobby_ingest.extract_captures_from_sqlite(db_path, campaign, "2026-11-08T08:00:00Z")
+                self.assertEqual(skipped, 0)
+                self.assertEqual(len(records), 1)
+                event_id, sha, owner_key, captured_dt, source_name, payload_json, _ = records[0]
+                self.assertEqual(event_id, campaigns.CAMPAIGNS[campaign]["event_id"])
+                self.assertEqual(len(sha), 64)
+                self.assertEqual(owner_key, "5001")
+                self.assertIn(f"roombots/{campaign}/", source_name)
+                ids = payload_json.adapted["team_key"]["owner_trained_chara_ids"]
+                self.assertEqual(ids, [12, 13, 14])
+
+    def test_snapshot_retries_on_transient_sqlite_error(self):
         with tempfile.TemporaryDirectory() as tmp:
-            db_path = pathlib.Path(tmp) / "lobby.sqlite"
-            _create_roombot_db(db_path, "cm22")
-            records, skipped = lobby_ingest.extract_captures_from_sqlite(db_path, "cm22", "2026-11-08T08:00:00Z")
-            self.assertEqual(skipped, 0)
-            self.assertEqual(len(records), 1)
-            event_id, sha, owner_key, captured_dt, source_name, payload_json, _ = records[0]
-            self.assertEqual(event_id, campaigns.CAMPAIGNS["cm22"]["event_id"])
-            self.assertEqual(len(sha), 64)
-            self.assertEqual(owner_key, "5001")
-            self.assertIn("roombots/", source_name)
-            ids = payload_json.adapted["team_key"]["owner_trained_chara_ids"]
-            self.assertEqual(ids, [12, 13, 14])
+            src = pathlib.Path(tmp) / "src.sqlite"
+            dst_dir = pathlib.Path(tmp) / "dst"
+            dst_dir.mkdir()
+            _create_roombot_db(src, "cm23")
+
+            calls = {"count": 0}
+            real_copy = lobby_ingest.shutil.copyfileobj
+
+            def flaky_copy(src_f, dst_f, length=0):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    dst_f.write(b"corrupt-partial-sqlite-header")
+                else:
+                    real_copy(src_f, dst_f, length)
+
+            with patch.object(lobby_ingest.shutil, "copyfileobj", side_effect=flaky_copy):
+                snap = lobby_ingest._snapshot_lobby_sqlite(src, dst_dir, attempts=3, retry_delay=0.0)
+            self.assertEqual(calls["count"], 2)
+            self.assertTrue(snap.is_file())
 
     def test_missing_lobby_file_behavior(self):
         with tempfile.TemporaryDirectory() as tmp:

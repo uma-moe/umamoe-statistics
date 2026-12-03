@@ -213,7 +213,7 @@ The `cm_daily/` package integrates the daily Champions Meeting pipeline into the
 - **Live resource service**: Instead of a static `umdb.json`, `cm_daily/resources.py` and `cm_daily/resources.mjs` fetch `/resources/manifest.json` and the 7 verified JSON artifacts from `RESOURCE_SERVICE_URL` (`http://192.168.100.2:3004`), verify SHA-256 checksums, and freeze `bundle-manifest.json` per run.
 - **Storage Box ingest & bulk simulation queue**:
   - `cm_daily/lobby_ingest.py` reads Roombot captures from `${STORAGEBOX_ANALYTICS_ROOT}/roombots/<cm_slug>/lobby.sqlite` via a local backup snapshot and upserts into `cm_analytics.cm_team_captures`.
-  - `cm_daily/storagebox.py` submits `-umamoe-<campaign>-...sqlite.gz` schedules atomically (`.partial` + SHA-256 verification + rename) to `${STORAGEBOX_QUEUE_DIR}` (mounted CIFS `/mnt/storagebox/bulk-queue`, with optional Paramiko SFTP fallback) and downloads/verifies finished `result.sqlite.gz`.
+  - `cm_daily/storagebox.py` submits `-umamoe-<campaign>-...sqlite.gz` schedules atomically (`.partial` + SHA-256 verification + rename) to `${STORAGEBOX_QUEUE_DIR}` (mounted CIFS `/mnt/storagebox/analytics/simulator`, with optional Paramiko SFTP fallback) and downloads/verifies finished `result.sqlite.gz`.
 - **Sanitized R2 publication**: `cm_daily/r2_publish.py` uploads only allowlisted public files under `${R2_CM_PREFIX}/<snapshotId>/` to `R2_DATA_BUCKET`, never publishing `*.private.*`, `.sqlite`, or viewer IDs, and updates `${R2_CM_PREFIX}/manifest.json` last.
 
 ## Server Compose Deployment (`deploy/compose.yaml`)
