@@ -73,42 +73,46 @@ class RecoveryTests(unittest.TestCase):
             self.assertFalse(pipeline.is_signal_exit(code), f"Unexpected signal exit for {code}")
 
     def test_main_does_not_mark_run_failed_on_signal_or_graceful_shutdown(self):
-        for exc_factory, expected_code in (
-            (lambda: pipeline.GracefulShutdown(15), 143),
-            (lambda: subprocess.CalledProcessError(-15, ["node"]), 143),
-        ):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_root = pathlib.Path(tmp) / "cm22"
+            for exc_factory, expected_code in (
+                (lambda: pipeline.GracefulShutdown(15), 143),
+                (lambda: subprocess.CalledProcessError(-15, ["node"]), 143),
+            ):
+                state_row = {"phase": "full-submitted", "date": "2026-12-03"}
+                cursor = _FakeCursor(state_row=state_row)
+                conn = _FakeConnection(cursor)
+                with (
+                    patch.object(pipeline, "STATE_ROOT", state_root),
+                    patch.object(pipeline, "connect", return_value=conn),
+                    patch.object(pipeline, "process", side_effect=exc_factory()),
+                    patch.object(pipeline, "save") as save_mock,
+                    patch.object(sys, "argv", ["pipeline.py", "--date", "2026-12-03"]),
+                ):
+                    with self.assertRaises(SystemExit) as ctx:
+                        pipeline.main()
+                    self.assertEqual(ctx.exception.code, expected_code)
+                    save_mock.assert_not_called()
+                    self.assertGreaterEqual(conn.rollback_calls, 1)
+                    self.assertTrue(conn.closed)
+
+            # Genuine non-signal failure still marks the run as failed and exits 65.
             state_row = {"phase": "full-submitted", "date": "2026-12-03"}
             cursor = _FakeCursor(state_row=state_row)
             conn = _FakeConnection(cursor)
             with (
+                patch.object(pipeline, "STATE_ROOT", state_root),
                 patch.object(pipeline, "connect", return_value=conn),
-                patch.object(pipeline, "process", side_effect=exc_factory()),
+                patch.object(pipeline, "process", side_effect=subprocess.CalledProcessError(1, ["node"])),
                 patch.object(pipeline, "save") as save_mock,
                 patch.object(sys, "argv", ["pipeline.py", "--date", "2026-12-03"]),
             ):
                 with self.assertRaises(SystemExit) as ctx:
                     pipeline.main()
-                self.assertEqual(ctx.exception.code, expected_code)
-                save_mock.assert_not_called()
-                self.assertGreaterEqual(conn.rollback_calls, 1)
-                self.assertTrue(conn.closed)
-
-        # Genuine non-signal failure still marks the run as failed and exits 65.
-        state_row = {"phase": "full-submitted", "date": "2026-12-03"}
-        cursor = _FakeCursor(state_row=state_row)
-        conn = _FakeConnection(cursor)
-        with (
-            patch.object(pipeline, "connect", return_value=conn),
-            patch.object(pipeline, "process", side_effect=subprocess.CalledProcessError(1, ["node"])),
-            patch.object(pipeline, "save") as save_mock,
-            patch.object(sys, "argv", ["pipeline.py", "--date", "2026-12-03"]),
-        ):
-            with self.assertRaises(SystemExit) as ctx:
-                pipeline.main()
-            self.assertEqual(ctx.exception.code, 65)
-            save_mock.assert_called_once()
-            saved_state = save_mock.call_args[0][1]
-            self.assertEqual(saved_state["phase"], "failed")
+                self.assertEqual(ctx.exception.code, 65)
+                save_mock.assert_called_once()
+                saved_state = save_mock.call_args[0][1]
+                self.assertEqual(saved_state["phase"], "failed")
 
     def test_clean_stale_partials_removes_only_partial_and_tmp_files(self):
         with tempfile.TemporaryDirectory() as tmp:
