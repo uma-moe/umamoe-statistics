@@ -11,7 +11,8 @@ import apply_schema
 class ApplySchemaTests(unittest.TestCase):
     def test_schema_sql_declares_all_expected_tables(self):
         sql = apply_schema.load_schema_sql()
-        self.assertIn("CREATE SCHEMA IF NOT EXISTS cm_analytics;", sql)
+        self.assertIn("information_schema.schemata", sql)
+        self.assertIn("CREATE SCHEMA cm_analytics", sql)
         for table in sorted(apply_schema.EXPECTED_TABLES):
             self.assertIn(f"CREATE TABLE IF NOT EXISTS cm_analytics.{table}", sql)
 

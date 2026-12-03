@@ -1,7 +1,15 @@
 -- Idempotent schema for unified Champions Meeting analytics inside honsemoe_db.
 -- Keeps all CM capture, orchestration, and serving snapshot tables isolated in cm_analytics.
 
-CREATE SCHEMA IF NOT EXISTS cm_analytics;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.schemata WHERE schema_name = 'cm_analytics'
+    ) THEN
+        EXECUTE 'CREATE SCHEMA cm_analytics';
+    END IF;
+END
+$$;
 
 CREATE TABLE IF NOT EXISTS cm_analytics.cm_team_captures (
     event_id integer NOT NULL,

@@ -410,10 +410,12 @@ jobs:
           }
 
           # Verify resource service reachability on the vSwitch before switching live containers.
-          compose run --rm -e CM_RUN_MODE=fetch-resources cm-daily
+          echo "=== Preflight resources ==="
+          compose run --rm -T -e CM_RUN_MODE=fetch-resources cm-daily </dev/null
 
           if [[ "$APPLY_SCHEMA" == "true" ]]; then
-            compose run --rm --entrypoint python cm-daily -m cm_daily.apply_schema
+            echo "=== Apply cm_analytics schema ==="
+            compose run --rm -T --entrypoint python cm-daily -m cm_daily.apply_schema </dev/null
           fi
 
           case "$DEPLOY_SERVICES" in
@@ -429,7 +431,8 @@ jobs:
               ;;
           esac
 
-          compose up -d --no-build "${services[@]}"
+          echo "=== Starting Compose services ==="
+          compose up -d --no-build "${services[@]}" </dev/null
 
           if [[ "$RUN_STATISTICS_NOW" == "true" ]]; then
             extra_args=(-e UMAMOE_RUN_MODE=once -e "UMAMOE_WORKER_THREADS=$WORKER_THREADS" -e "UMAMOE_BATCH_ROWS=$BATCH_ROWS")
@@ -439,13 +442,14 @@ jobs:
             if [[ -n "$LIMIT" ]]; then
               extra_args+=(-e "UMAMOE_LIMIT=$LIMIT")
             fi
-            compose run --rm "${extra_args[@]}" team-stadium-stats
+            compose run --rm -T "${extra_args[@]}" team-stadium-stats </dev/null
           fi
 
           if [[ "$CM_ONE_SHOT" != "none" ]]; then
-            compose run --rm -e "CM_RUN_MODE=$CM_ONE_SHOT" cm-daily
+            compose run --rm -T -e "CM_RUN_MODE=$CM_ONE_SHOT" cm-daily </dev/null
           fi
 
+          echo "=== Verifying containers ==="
           sleep 3
           for svc in "${services[@]}"; do
             cname="umamoe-${svc}"
