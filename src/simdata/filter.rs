@@ -820,10 +820,7 @@ pub(crate) fn projectTeams(
     rows: &[TeamRow],
     builds: &[BuildRow],
 ) -> Vec<PublicTeam> {
-    let by_id: HashMap<&str, &Value> = builds
-        .iter()
-        .map(|b| (b.buildId.as_str(), &b.publicData))
-        .collect();
+    let by_id: HashMap<&str, &BuildRow> = builds.iter().map(|b| (b.buildId.as_str(), b)).collect();
 
     rows.iter()
         .map(|row| {
@@ -833,10 +830,22 @@ pub(crate) fn projectTeams(
                 .map(|build_id| {
                     let mut map = Map::new();
                     map.insert("id".to_string(), Value::String(build_id.clone()));
-                    if let Some(Value::Object(public_obj)) = by_id.get(build_id.as_str()) {
-                        for (k, v) in public_obj {
-                            if k != "id" && k != "input" {
-                                map.insert(k.clone(), v.clone());
+                    if let Some(build) = by_id.get(build_id.as_str()) {
+                        if let Value::Object(public_obj) = &build.publicData {
+                            for (k, v) in public_obj {
+                                if k != "id" && k != "input" {
+                                    map.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                        if !map.get("fans").is_some_and(|v| !v.is_null()) {
+                            if let Some(fans) = build.fans {
+                                map.insert("fans".to_string(), Value::from(fans));
+                            }
+                        }
+                        if !map.get("wins").is_some_and(|v| !v.is_null()) {
+                            if let Some(wins) = build.wins {
+                                map.insert("wins".to_string(), Value::from(wins));
                             }
                         }
                     }

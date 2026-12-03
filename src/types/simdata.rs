@@ -198,6 +198,8 @@ pub struct TeamRow {
 pub struct BuildRow {
     pub buildId: String,
     pub publicData: Value,
+    pub fans: Option<i64>,
+    pub wins: Option<i64>,
 }
 
 #[derive(Clone, Debug)]

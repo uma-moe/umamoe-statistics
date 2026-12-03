@@ -309,6 +309,16 @@ class SyntheticPipelineE2ETests(unittest.TestCase):
             self.assertEqual(ready["activations"], 30)
             self.assertTrue((output_dir / "data" / sid / "performers.json.gz").is_file())
 
+            team_shard = json.loads(
+                gzip.decompress((output_dir / "data" / sid / "teams" / "0.json.gz").read_bytes())
+            )
+            self.assertEqual(len(team_shard["teams"]), 3)
+            for team in team_shard["teams"].values():
+                self.assertEqual(len(team["members"]), 3)
+                for member in team["members"]:
+                    self.assertEqual(member["fans"], 250000)
+                    self.assertEqual(member["wins"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

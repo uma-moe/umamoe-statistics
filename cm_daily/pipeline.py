@@ -572,8 +572,12 @@ def copy_historical_builds(cursor,sid,campaign,candidates_from,candidates_where)
      bid=build['buildId']
      if bid in seen:continue
      seen.add(bid)
+     public_data=dict(build['publicData'])
+     inp=build.get('input') or {}
+     if public_data.get('fans') is None and type(inp.get('fanCount')) is int and inp['fanCount']>=0:public_data['fans']=inp['fanCount']
+     if public_data.get('wins') is None and type(inp.get('singleModeWinCount')) is int and inp['singleModeWinCount']>=0:public_data['wins']=inp['singleModeWinCount']
      rows.append((sid,bid,Json(build['input']),build['popularityScore'],build['cardId'],build['charaId'],
-      build['runningStyle'],build['displayName'],Json(build['publicData'])))
+      build['runningStyle'],build['displayName'],Json(public_data)))
    if rows:
     execute_values(cursor,'''INSERT INTO simulation_builds(snapshot_id,build_id,input,popularity_score,card_id,chara_id,running_style,display_name,public_data)
      VALUES %s ON CONFLICT DO NOTHING''',rows,page_size=100)

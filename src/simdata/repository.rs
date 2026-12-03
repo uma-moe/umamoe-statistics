@@ -403,7 +403,16 @@ impl SimDataStore for PostgresSimDataStore {
             }
             let rows = self
                 .queryRows(
-                    "SELECT build_id, public_data
+                    "SELECT build_id,
+                            public_data,
+                            COALESCE(
+                                NULLIF(input->'fanCount', 'null'::jsonb),
+                                NULLIF(input->'fan_count', 'null'::jsonb)
+                            ) AS input_fans,
+                            COALESCE(
+                                NULLIF(input->'singleModeWinCount', 'null'::jsonb),
+                                NULLIF(input->'single_mode_win_count', 'null'::jsonb)
+                            ) AS input_wins
                      FROM simulation_builds
                      WHERE snapshot_id = $1 AND build_id = ANY($2::text[])",
                     &[&snapshot_id, &build_ids],
@@ -414,6 +423,8 @@ impl SimDataStore for PostgresSimDataStore {
                 .map(|row| BuildRow {
                     buildId: row.get("build_id"),
                     publicData: row.get("public_data"),
+                    fans: extractNonNegativeInt(row.get("input_fans")),
+                    wins: extractNonNegativeInt(row.get("input_wins")),
                 })
                 .collect())
         })
@@ -445,4 +456,8 @@ fn decodeTeamRowWithTotals(row: &Row) -> TeamRow {
     base.totalTeams = row.try_get("total_teams").ok();
     base.totalOwners = row.try_get("total_owners").ok();
     base
+}
+
+pub(crate) fn extractNonNegativeInt(value: Option<Value>) -> Option<i64> {
+    value.and_then(|v| v.as_i64()).filter(|&n| n >= 0)
 }

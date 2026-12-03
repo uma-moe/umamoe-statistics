@@ -1,6 +1,6 @@
 use super::metadata::normalizeRaceConditionMetadata;
 use super::rate_limit::IpRateLimiter;
-use super::repository::{SimDataStore, StoreFuture};
+use super::repository::{extractNonNegativeInt, SimDataStore, StoreFuture};
 use super::{
     buildRouter, ApiError, BuildRow, EditorCatalogRow, QueryParam, SimDataApiConfig,
     SimDataAppState, SimDataCache, SkillBuildCountRow, TeamDistributionRow, TeamRow,
@@ -302,6 +302,8 @@ async fn routesAllSimDataEndpointsWithoutCollision() {
         .map(|id| BuildRow {
             buildId: id,
             publicData: json!({ "card": 1, "skills": [] }),
+            fans: None,
+            wins: None,
         })
         .collect();
 
@@ -598,6 +600,8 @@ async fn teamSearchHydratesPublicBuildsOnlyAndNeverLeaksInput() {
                 "skills": [],
                 "input": { "secret": "must-not-leak" }
             }),
+            fans: Some(250_000 + idx as i64),
+            wins: Some(10 + idx as i64),
         })
         .collect();
 
@@ -620,6 +624,8 @@ async fn teamSearchHydratesPublicBuildsOnlyAndNeverLeaksInput() {
     );
     assert_eq!(payload["teams"][0]["memberWins"], json!([20, 15, 5]));
     assert_eq!(payload["teams"][0]["members"][0]["id"], build_ids[0]);
+    assert_eq!(payload["teams"][0]["members"][0]["fans"], 250_000);
+    assert_eq!(payload["teams"][0]["members"][0]["wins"], 10);
     assert!(payload["teams"][0]["members"][0].get("input").is_none());
 
     let log = store.sqlLog();
@@ -863,6 +869,8 @@ async fn teamDetailAndOtherTeamsExposeBenchedAndHistoricalStatus() {
         .map(|id| BuildRow {
             buildId: id,
             publicData: json!({ "card": 1, "chara": 1, "style": 1, "skills": [] }),
+            fans: None,
+            wins: None,
         })
         .collect();
     let app = buildTestRouter(MockStore::new(state), false);
@@ -889,6 +897,64 @@ async fn teamDetailAndOtherTeamsExposeBenchedAndHistoricalStatus() {
         payload["teams"][1]["evaluatedSnapshotId"],
         "cm20-2026-09-28"
     );
+}
+
+#[tokio::test]
+async fn teamDetailProjectsFansAndWinsFromPublicDataOrFallback() {
+    let team_id = sampleTeamId();
+    let build_ids = sampleBuildIds();
+    let mut state = MockState::default();
+    state.singleTeam = Some(TeamRow {
+        teamId: team_id.clone(),
+        ownerKey: "p0".to_string(),
+        memberBuildIds: build_ids.clone(),
+        evaluationRaces: 100,
+        teamWins: 50,
+        memberWins: vec![20, 20, 10],
+        ..Default::default()
+    });
+    state.builds = vec![
+        BuildRow {
+            buildId: build_ids[0].clone(),
+            publicData: json!({ "card": 100101, "fans": 320_000, "wins": 14, "skills": [] }),
+            fans: Some(100_000),
+            wins: Some(5),
+        },
+        BuildRow {
+            buildId: build_ids[1].clone(),
+            publicData: json!({ "card": 100201, "fans": null, "skills": [] }),
+            fans: Some(180_000),
+            wins: Some(9),
+        },
+        BuildRow {
+            buildId: build_ids[2].clone(),
+            publicData: json!({ "card": 100301, "skills": [] }),
+            fans: None,
+            wins: None,
+        },
+    ];
+    let app = buildTestRouter(MockStore::new(state), false);
+
+    let (status, _, payload) = sendReq(
+        &app,
+        &format!("/api/simdata/snapshots/cm23-2026-12-03/teams/{team_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let members = payload["team"]["members"].as_array().unwrap();
+    assert_eq!(members[0]["fans"], 320_000);
+    assert_eq!(members[0]["wins"], 14);
+    assert_eq!(members[1]["fans"], 180_000);
+    assert_eq!(members[1]["wins"], 9);
+    assert!(members[2].get("fans").is_none());
+    assert!(members[2].get("wins").is_none());
+
+    assert_eq!(extractNonNegativeInt(Some(json!(0))), Some(0));
+    assert_eq!(extractNonNegativeInt(Some(json!(250_000))), Some(250_000));
+    assert_eq!(extractNonNegativeInt(Some(json!(-1))), None);
+    assert_eq!(extractNonNegativeInt(Some(json!("250000"))), None);
+    assert_eq!(extractNonNegativeInt(Some(Value::Null)), None);
+    assert_eq!(extractNonNegativeInt(None), None);
 }
 
 #[tokio::test]

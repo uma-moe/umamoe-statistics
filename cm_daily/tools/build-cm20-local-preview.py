@@ -134,6 +134,7 @@ for ti,(team_id,owner) in enumerate(rows):
             detail={'id':f'b{bi}','card':card,'chara':character,'style':style,'racingStyle':racing_style,
                 'score':s['score'],'stats':[r['stats'][k] for k in ['speed','stamina','power','guts','wisdom']],
                 'aptitudes':[grades[r['aptitudes']['distance'][distance_index]],grades[r['aptitudes']['ground'][surface_index]],grades[r['aptitudes']['running_style'][0 if r['running_style']=='Oonige' else native_styles[r['running_style']]-1]]],
+                'fans':r['fan_count'],'wins':r['single_mode_win_count'],
                 'skills':[[k['skill_id'],k['level']] for k in r['skills']], 'skillPoints':skill_points(learned_skill_ids),
                 'trainedIds':[], 'deck':sorted(deck,key=lambda d:d['position']), 'parents':sorted(parents,key=lambda p:p['positionId'])}
             builds.append({k:detail[k] for k in ['id','card','chara','style','racingStyle','score']})
