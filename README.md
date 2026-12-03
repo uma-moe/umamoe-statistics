@@ -218,9 +218,48 @@ The `cm_daily/` package integrates the daily Champions Meeting pipeline into the
 
 ## Server Compose Deployment (`deploy/compose.yaml`)
 
-On manual (non-CI) hosts, put secrets in `deploy/analytics.env` (`chmod 600`), ensure `/mnt/storagebox` is mounted (`uid=1000,gid=1000`) and `/srv/uma-analytics/state/{team-stadium,cm}` exists, then build and start both services under `umamoe-analytics.slice`:
+On manual (non-CI) hosts, put secrets in `deploy/analytics.env` (`chmod 600`), ensure `/mnt/storagebox` is mounted (`uid=1000,gid=1000`) and `/srv/uma-analytics/state/{team-stadium,cm}` exists, then build and start the services under `umamoe-analytics.slice`:
 
 ```bash
 docker compose -f deploy/compose.yaml build
 docker compose -f deploy/compose.yaml up -d
+```
+
+## High-Volume CM SimData HTTP API (`umamoe-simdata-api`)
+
+`src/bin/umamoe-simdata-api.rs` provides a standalone read-only Axum/Tokio HTTP server mirroring the `/api/simdata/*` contract against PostgreSQL (`honsemoe_db`, schema `cm_analytics`):
+
+- **Endpoints**:
+  - `GET /healthz`, `GET /readyz`
+  - `GET /api/simdata/manifest`
+  - `GET /api/simdata/snapshots/{snapshotId}/{summary,coverage,skill-effects}`
+  - `GET /api/simdata/snapshots/{snapshotId}/skills/overview`
+  - `GET /api/simdata/snapshots/{snapshotId}/skills/details/{skillId}`
+  - `GET /api/simdata/snapshots/{snapshotId}/uma-usage`
+  - `GET /api/simdata/snapshots/{snapshotId}/characters/{cardId}-{style}`
+  - `GET /api/simdata/snapshots/{snapshotId}/editor-catalog`
+  - `GET /api/simdata/snapshots/{snapshotId}/teams`
+  - `GET /api/simdata/snapshots/{snapshotId}/team-distribution`
+  - `GET /api/simdata/snapshots/{snapshotId}/teams/{teamId}`
+  - `GET /api/simdata/snapshots/{snapshotId}/teams/{teamId}/other-teams`
+- **Caching & Concurrency**:
+  - `deadpool-postgres` connection pool with `search_path=cm_analytics,public`, `statement_timeout`, read-only transactions (`SIMDATA_DB_READ_ONLY=true`), and bounded in-flight DB semaphore.
+  - Weighted `moka` in-memory response cache with singleflight miss coalescing, strong `ETag` / `304 Not Modified`, and pre-compressed gzip responses (`Vary: Accept-Encoding`).
+  - Bounded per-IP fixed-window rate limiter reading `cf-connecting-ip` / `x-forwarded-for`.
+- **Private Subnet Exposure**:
+  - `deploy/compose.yaml` publishes `simdata-api` only on `${SIMDATA_API_HOST_BIND:-192.168.100.1}:${SIMDATA_API_PORT:-3005}:3005` so the main backend Nginx (`192.168.100.2`) can proxy `/api/simdata/` over the private Hetzner vSwitch (`proxy_pass http://192.168.100.1:3005;`).
+
+Main backend Nginx reverse-proxy location block:
+
+```nginx
+location /api/simdata/ {
+    proxy_pass http://192.168.100.1:3005;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;
+    proxy_set_header Connection "";
+    proxy_read_timeout 30s;
+}
 ```
