@@ -32,4 +32,22 @@ struct Args {
 
     #[arg(long, default_value_t = 100_000)]
     batch_rows: usize,
+
+    #[arg(long)]
+    r2_endpoint: Option<String>,
+
+    #[arg(long)]
+    r2_bucket: Option<String>,
+
+    #[arg(long)]
+    r2_prefix: Option<String>,
+
+    #[arg(long)]
+    r2_public_url: Option<String>,
+
+    #[arg(long)]
+    base_path_prefix: Option<String>,
+
+    #[arg(long)]
+    skip_local_output: bool,
 }

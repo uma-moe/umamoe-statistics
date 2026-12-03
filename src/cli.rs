@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
+use crate::r2::{R2Client, R2Config};
 use crate::resources::{printProgress, ResourceMonitor};
 use crate::statistics::{
     loadSupportCardTypes,
@@ -38,17 +39,37 @@ pub(crate) fn run() -> Result<()> {
         .database_url
         .or_else(|| env::var("DATABASE_URL").ok())
         .ok_or_else(|| anyhow!("Set DATABASE_URL or pass --database-url"))?;
+    let r2_config = R2Config::fromCliOrEnv(
+        args.r2_endpoint.as_deref(),
+        args.r2_bucket.as_deref(),
+        args.r2_prefix.as_deref(),
+        args.base_path_prefix.as_deref(),
+    )?;
+    let r2_client = r2_config.map(R2Client::new).transpose()?;
+    let r2_public_url = args
+        .r2_public_url
+        .or_else(|| env::var("R2_DATA_PUBLIC_URL").ok())
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty());
+    let skip_local_output = args.skip_local_output
+        || env::var("UMAMOE_SKIP_LOCAL_OUTPUT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
     let dataset_version = args
         .dataset_version
         .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
     let output_root = resolveFrom(&repo_root, args.output_dir);
-    let publish_roots = if args.publish_dirs.is_empty() {
-        vec![output_root]
-    } else {
+    let has_explicit_publish_dirs = !args.publish_dirs.is_empty();
+    let write_local = has_explicit_publish_dirs || (!skip_local_output && r2_client.is_none());
+    let publish_roots = if has_explicit_publish_dirs {
         args.publish_dirs
             .into_iter()
             .map(|path| resolveFrom(&repo_root, path))
             .collect::<Vec<_>>()
+    } else if write_local {
+        vec![output_root]
+    } else {
+        Vec::new()
     };
     println!(
         "Loaded {} support-card type mappings from cards.json...",
@@ -112,10 +133,24 @@ pub(crate) fn run() -> Result<()> {
         compiler.writeOutputs(publish_root)?;
     }
 
+    if let Some(client) = &r2_client {
+        let prefix = client.objectKey("");
+        println!(
+            "Publishing statistics to R2 bucket '{}' (prefix '{}')...",
+            client.bucket(),
+            prefix
+        );
+        compiler.publishToR2(client, worker_threads)?;
+        if let Some(public_url) = &r2_public_url {
+            println!("Published public manifest: {public_url}/{prefix}/datasets.json");
+        }
+    }
+
     println!(
-        "Done. Dataset {} written to {} output root(s).",
+        "Done. Dataset {} written to {} local root(s){}.",
         dataset_version,
-        publish_roots.len()
+        publish_roots.len(),
+        if r2_client.is_some() { " + R2" } else { "" }
     );
     printProgress(
         &mut resource_monitor,

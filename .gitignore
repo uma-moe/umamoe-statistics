@@ -2,3 +2,8 @@
 /statistics/
 .env
 Cargo.lock
+__pycache__/
+*.py[cod]
+deploy/analytics.env
+deploy/ci-secrets.env
+deploy/.images.env
