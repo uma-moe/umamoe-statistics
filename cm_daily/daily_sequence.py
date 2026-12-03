@@ -11,7 +11,10 @@ import subprocess
 import sys
 import psycopg2
 
-from campaigns import active_campaigns, campaign_environment
+try:
+    from .campaigns import active_campaigns, campaign_environment
+except ImportError:
+    from campaigns import active_campaigns, campaign_environment
 
 
 def run_campaign(campaign: str, date: str, freeze: bool = False) -> None:
@@ -35,14 +38,21 @@ def next_run(rows: list[tuple[str, str, str]], campaigns: list[str]) -> tuple[st
     return None
 
 
-def main() -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--freeze-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--freeze-only", action="store_true")
+    mode.add_argument("--drain", action="store_true")
     parser.add_argument("--date")
-    parser.add_argument("--campaigns", help="Comma-separated campaign IDs (default: enabled in campaigns.json)")
-    args = parser.parse_args()
+    parser.add_argument("--campaigns", help="Comma-separated campaign IDs (default: CM_DAILY_CAMPAIGN or enabled in campaigns.json)")
+    return parser.parse_args(argv)
 
-    campaigns = active_campaigns(args.campaigns)
+
+def main() -> None:
+    args = parse_args()
+
+    selected_campaigns = args.campaigns or os.environ.get("CM_DAILY_CAMPAIGN")
+    campaigns = active_campaigns(selected_campaigns)
     if not campaigns:
         print(json.dumps({"sequenceIdle": True, "reason": "no active campaigns"}), flush=True)
         return
