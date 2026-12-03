@@ -98,6 +98,8 @@ run_generator() {
     for target_root in $UMAMOE_TARGET_ROOTS; do
       set -- "$@" --publish-dir "${target_root%/}/${statistics_relative_dir#/}"
     done
+  elif [ -n "${R2_ENDPOINT:-}" ] && ! is_true "${UMAMOE_WRITE_LOCAL:-false}"; then
+    set -- "$@" --skip-local-output
   else
     set -- "$@" --output-dir "$output_dir"
   fi

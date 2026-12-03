@@ -1,4 +1,4 @@
-name: Build And Deploy Statistics
+name: Build And Deploy Analytics
 
 on:
   push:
@@ -11,89 +11,147 @@ on:
       - master
   workflow_dispatch:
     inputs:
-      deploy_target:
-        description: Deployment target
+      deploy_services:
+        description: Services to deploy via Docker Compose
         required: true
         default: both
         type: choice
         options:
-          - beta
-          - production
           - both
+          - team-stadium-stats
+          - cm-daily
+          - none
+      apply_schema:
+        description: Apply idempotent cm_analytics PostgreSQL DDL on deploy
+        required: true
+        default: true
+        type: boolean
+      run_statistics_now:
+        description: Run a one-shot Team Stadium statistics export immediately after deploy
+        required: true
+        default: false
+        type: boolean
       dataset_version:
-        description: Optional dataset id for the immediate run, for example 2026-W19. Empty uses the generator default.
+        description: Optional Team Stadium dataset id for immediate run (e.g. 2026-W49)
         required: false
         default: ''
         type: string
       limit:
-        description: Optional row limit for an immediate smoke run. Leave empty for the full dataset.
+        description: Optional row limit for immediate Team Stadium smoke run
         required: false
         default: ''
         type: string
       worker_threads:
-        description: Parallel aggregation workers. Use 3 for moderate CPU, 1 for serial mode.
+        description: Parallel aggregation workers for Team Stadium stats
         required: false
         default: '3'
         type: string
       batch_rows:
-        description: Rows per worker batch before the next trainer boundary.
+        description: Rows per worker batch for Team Stadium stats
         required: false
         default: '100000'
         type: string
-      run_statistics_now:
-        description: Run a statistics export immediately after starting the scheduler container.
+      cm_one_shot:
+        description: Optional one-shot CM pipeline mode to run after deploy
         required: true
-        default: true
-        type: boolean
+        default: none
+        type: choice
+        options:
+          - none
+          - freeze
+          - drain
+          - once
+          - ingest-only
+          - fetch-resources
 
 permissions:
   contents: read
 
 env:
   PLATFORM: linux/amd64
-  CACHE_SCOPE: statistics-container
   DEPLOY_USER: github
-  REMOTE_IMAGE_DIR: /tmp/umamoe-statistics-images
-  IMAGE_NAME: umamoe-statistics-generator
-  ENV_FILE: /opt/umamoe-statistics/statistics.env
-  PROD_FRONTEND_ROOT: /var/www/html/umamoe
-  BETA_FRONTEND_ROOT: /var/www/html/umamoe_beta
-  STATISTICS_RELATIVE_DIR: assets/statistics
+  REMOTE_DIR: /srv/apps/umamoe-analytics
+  REMOTE_IMAGE_DIR: /tmp/umamoe-analytics-images
+  STATS_IMAGE_NAME: umamoe-statistics-generator
+  CM_IMAGE_NAME: umamoe-cm-daily
 
 concurrency:
   group: deploy-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
+  verify:
+    name: Verify Rust And CM Analytics
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install Python dependencies
+        run: pip install --no-cache-dir -r cm_daily/requirements.txt
+
+      - name: Run Rust formatting and tests
+        run: |
+          cargo fmt --check
+          rustfmt --check --edition 2021 src/types/cli.rs src/types/resources.rs src/types/statistics.rs src/types/r2.rs
+          cargo test --locked
+
+      - name: Run cm_daily Python and Node tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/cm_daily
+        run: |
+          python -m unittest discover -s cm_daily/tests -p "test_*.py" -v
+          node --test cm_daily/tests/simdata-skill-build-counts.test.mjs
+
   build:
-    name: Build Statistics Image
+    name: Build Analytics Images
+    needs: verify
     runs-on: ubuntu-latest
     outputs:
       archive_name: ${{ steps.meta.outputs.archive_name }}
-      dataset_version: ${{ steps.plan.outputs.dataset_version }}
-      deploy_target: ${{ steps.plan.outputs.deploy_target }}
-      image_tag: ${{ steps.meta.outputs.image_tag }}
-      limit: ${{ steps.plan.outputs.limit }}
+      stats_image: ${{ steps.meta.outputs.stats_image }}
+      cm_image: ${{ steps.meta.outputs.cm_image }}
+      deploy_services: ${{ steps.plan.outputs.deploy_services }}
+      apply_schema: ${{ steps.plan.outputs.apply_schema }}
       run_statistics_now: ${{ steps.plan.outputs.run_statistics_now }}
+      dataset_version: ${{ steps.plan.outputs.dataset_version }}
+      limit: ${{ steps.plan.outputs.limit }}
       worker_threads: ${{ steps.plan.outputs.worker_threads }}
       batch_rows: ${{ steps.plan.outputs.batch_rows }}
+      cm_one_shot: ${{ steps.plan.outputs.cm_one_shot }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Choose deployment plan
         id: plan
         shell: bash
         run: |
-          deploy_target="${{ github.event.inputs.deploy_target || 'both' }}"
+          set -euo pipefail
+          deploy_services="${{ github.event.inputs.deploy_services || 'both' }}"
+          apply_schema="${{ github.event.inputs.apply_schema || 'true' }}"
+          run_statistics_now="${{ github.event.inputs.run_statistics_now || 'false' }}"
           dataset_version="${{ github.event.inputs.dataset_version || '' }}"
           limit="${{ github.event.inputs.limit || '' }}"
           worker_threads="${{ github.event.inputs.worker_threads || '3' }}"
           batch_rows="${{ github.event.inputs.batch_rows || '100000' }}"
-          run_statistics_now="${{ github.event.inputs.run_statistics_now || 'false' }}"
+          cm_one_shot="${{ github.event.inputs.cm_one_shot || 'none' }}"
 
           validate_positive_int() {
             local name="$1"
@@ -107,27 +165,34 @@ jobs:
           validate_positive_int worker_threads "$worker_threads"
           validate_positive_int batch_rows "$batch_rows"
 
-          echo "deploy_target=$deploy_target" >> "$GITHUB_OUTPUT"
-          echo "dataset_version=$dataset_version" >> "$GITHUB_OUTPUT"
-          echo "limit=$limit" >> "$GITHUB_OUTPUT"
-          echo "worker_threads=$worker_threads" >> "$GITHUB_OUTPUT"
-          echo "batch_rows=$batch_rows" >> "$GITHUB_OUTPUT"
-          echo "run_statistics_now=$run_statistics_now" >> "$GITHUB_OUTPUT"
+          {
+            echo "deploy_services=$deploy_services"
+            echo "apply_schema=$apply_schema"
+            echo "run_statistics_now=$run_statistics_now"
+            echo "dataset_version=$dataset_version"
+            echo "limit=$limit"
+            echo "worker_threads=$worker_threads"
+            echo "batch_rows=$batch_rows"
+            echo "cm_one_shot=$cm_one_shot"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set image metadata
         id: meta
         shell: bash
         run: |
-          image_tag="${IMAGE_NAME}:${GITHUB_SHA}"
-          archive_name="${IMAGE_NAME}-${GITHUB_SHA}.tar.gz"
-
-          echo "image_tag=$image_tag" >> "$GITHUB_OUTPUT"
-          echo "archive_name=$archive_name" >> "$GITHUB_OUTPUT"
+          stats_image="${STATS_IMAGE_NAME}:${GITHUB_SHA}"
+          cm_image="${CM_IMAGE_NAME}:${GITHUB_SHA}"
+          archive_name="umamoe-analytics-${GITHUB_SHA}.tar.gz"
+          {
+            echo "stats_image=$stats_image"
+            echo "cm_image=$cm_image"
+            echo "archive_name=$archive_name"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build statistics image
+      - name: Build Team Stadium statistics image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -135,44 +200,68 @@ jobs:
           platforms: ${{ env.PLATFORM }}
           pull: true
           load: true
-          tags: ${{ steps.meta.outputs.image_tag }}
-          cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}
-          cache-to: type=gha,mode=max,scope=${{ env.CACHE_SCOPE }}
+          tags: ${{ steps.meta.outputs.stats_image }}
+          cache-from: type=gha,scope=statistics-container
+          cache-to: type=gha,mode=max,scope=statistics-container
 
-      - name: Save statistics image
-        if: github.event_name != 'pull_request'
+      - name: Build CM daily pipeline image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.cm-daily
+          platforms: ${{ env.PLATFORM }}
+          pull: true
+          load: true
+          tags: ${{ steps.meta.outputs.cm_image }}
+          cache-from: type=gha,scope=cm-daily-container
+          cache-to: type=gha,mode=max,scope=cm-daily-container
+
+      - name: Smoke-test built container images
         shell: bash
         run: |
-          docker save "${{ steps.meta.outputs.image_tag }}" | gzip -1 > "${{ runner.temp }}/${{ steps.meta.outputs.archive_name }}"
+          set -euo pipefail
+          docker run --rm --entrypoint umamoe-statistics-generator "${{ steps.meta.outputs.stats_image }}" --help >/dev/null
+          docker run --rm --entrypoint "" "${{ steps.meta.outputs.cm_image }}" sh -c \
+            "python -m unittest discover -s /app/cm_daily/tests -p 'test_*.py' -v && node --test /app/cm_daily/tests/simdata-skill-build-counts.test.mjs"
 
-      - name: Upload statistics image artifact
-        if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+      - name: Save built images for deploy
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.plan.outputs.deploy_services != 'none'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker save "${{ steps.meta.outputs.stats_image }}" "${{ steps.meta.outputs.cm_image }}" \
+            | gzip -1 > "${{ runner.temp }}/${{ steps.meta.outputs.archive_name }}"
+
+      - name: Cache built images for deploy job
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.plan.outputs.deploy_services != 'none'
+        uses: actions/cache/save@v4
         with:
-          name: statistics-image
           path: ${{ runner.temp }}/${{ steps.meta.outputs.archive_name }}
-          if-no-files-found: error
+          key: analytics-images-${{ github.run_id }}
 
   deploy:
-    name: Deploy Statistics
-    if: github.event_name != 'pull_request' && contains(fromJSON('["beta", "production", "both"]'), needs.build.outputs.deploy_target)
+    name: Deploy Analytics Stack
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && needs.build.outputs.deploy_services != 'none'
     needs: build
     runs-on: ubuntu-latest
-    environment:
-      name: ${{ needs.build.outputs.deploy_target == 'beta' && 'beta' || 'production' }}
+    environment: production
 
     steps:
-      - name: Download statistics image artifact
-        uses: actions/download-artifact@v4
+      - name: Checkout Compose and schema files
+        uses: actions/checkout@v4
+
+      - name: Restore built images from cache
+        uses: actions/cache/restore@v4
         with:
-          name: statistics-image
-          path: ${{ runner.temp }}
+          path: ${{ runner.temp }}/${{ needs.build.outputs.archive_name }}
+          key: analytics-images-${{ github.run_id }}
+          fail-on-cache-miss: true
 
       - name: Mask deployment metadata
         shell: bash
         env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ secrets.ANALYTICS_DEPLOY_HOST || secrets.DEPLOY_HOST }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.ANALYTICS_DEPLOY_KNOWN_HOSTS || secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
 
@@ -184,7 +273,6 @@ jobs:
           }
 
           mask_value "$DEPLOY_HOST"
-
           while IFS= read -r known_host_line; do
             mask_value "$known_host_line"
             read -r known_host _ key_body _ <<< "$known_host_line"
@@ -198,6 +286,7 @@ jobs:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
         run: |
           set -euo pipefail
+          : "${DEPLOY_SSH_KEY:?DEPLOY_SSH_KEY secret is required}"
           eval "$(ssh-agent -s)" >/dev/null
           echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
           echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
@@ -206,136 +295,167 @@ jobs:
       - name: Configure known hosts
         shell: bash
         env:
-          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.ANALYTICS_DEPLOY_KNOWN_HOSTS || secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
-          if [ -z "$DEPLOY_KNOWN_HOSTS" ]; then
-            echo "DEPLOY_KNOWN_HOSTS is required for deploy host verification." >&2
-            exit 1
-          fi
+          : "${DEPLOY_KNOWN_HOSTS:?Set ANALYTICS_DEPLOY_KNOWN_HOSTS (or DEPLOY_KNOWN_HOSTS)}"
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
 
-      - name: Deploy statistics
+      - name: Deploy over SSH and start Compose stack
         shell: bash
         env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
+          DEPLOY_HOST: ${{ secrets.ANALYTICS_DEPLOY_HOST || secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.ANALYTICS_DEPLOY_PORT || secrets.DEPLOY_PORT || '22' }}
           ARCHIVE_NAME: ${{ needs.build.outputs.archive_name }}
-          IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
-          DEPLOY_TARGET: ${{ needs.build.outputs.deploy_target }}
+          STATS_IMAGE: ${{ needs.build.outputs.stats_image }}
+          CM_DAILY_IMAGE: ${{ needs.build.outputs.cm_image }}
+          DEPLOY_SERVICES: ${{ needs.build.outputs.deploy_services }}
+          APPLY_SCHEMA: ${{ needs.build.outputs.apply_schema }}
+          RUN_STATISTICS_NOW: ${{ needs.build.outputs.run_statistics_now }}
           DATASET_VERSION: ${{ needs.build.outputs.dataset_version }}
           LIMIT: ${{ needs.build.outputs.limit }}
           WORKER_THREADS: ${{ needs.build.outputs.worker_threads }}
           BATCH_ROWS: ${{ needs.build.outputs.batch_rows }}
-          RUN_STATISTICS_NOW: ${{ needs.build.outputs.run_statistics_now }}
+          CM_ONE_SHOT: ${{ needs.build.outputs.cm_one_shot }}
+          DATABASE_URL: ${{ secrets.ANALYTICS_DATABASE_URL || secrets.DATABASE_URL }}
+          CM_DATABASE_URL: ${{ secrets.CM_DATABASE_URL || secrets.ANALYTICS_DATABASE_URL || secrets.DATABASE_URL }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID || secrets.R2_COMPANION_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY || secrets.R2_COMPANION_SECRET_ACCESS_KEY }}
+          R2_PRIVATE_ARCHIVE_BUCKET: ${{ secrets.R2_PRIVATE_ARCHIVE_BUCKET }}
+          STORAGEBOX_SFTP_HOST: ${{ secrets.STORAGEBOX_SFTP_HOST }}
+          STORAGEBOX_SFTP_PORT: ${{ secrets.STORAGEBOX_SFTP_PORT }}
+          STORAGEBOX_SFTP_USER: ${{ secrets.STORAGEBOX_SFTP_USER }}
+          STORAGEBOX_SFTP_PASSWORD: ${{ secrets.STORAGEBOX_SFTP_PASSWORD }}
+          STORAGEBOX_SFTP_DIRECTORY: ${{ secrets.STORAGEBOX_SFTP_DIRECTORY }}
         run: |
           set -euo pipefail
+          : "${DEPLOY_HOST:?Set ANALYTICS_DEPLOY_HOST (or DEPLOY_HOST)}"
+          : "${DATABASE_URL:?Set ANALYTICS_DATABASE_URL (or DATABASE_URL)}"
+
+          secrets_tmp="${{ runner.temp }}/ci-secrets.env"
+          trap 'rm -f "$secrets_tmp"' EXIT
+          (umask 077; : > "$secrets_tmp")
+          {
+            printf 'DATABASE_URL=%s\n' "$DATABASE_URL"
+            printf 'CM_DATABASE_URL=%s\n' "$CM_DATABASE_URL"
+            if [[ -n "${R2_ACCESS_KEY_ID:-}" ]] && [[ -n "${R2_SECRET_ACCESS_KEY:-}" ]]; then
+              printf 'R2_ENDPOINT=%s\n' "${R2_ENDPOINT:-https://745c47c02cb232e8db4d925315151b26.r2.cloudflarestorage.com}"
+              printf 'R2_ACCESS_KEY_ID=%s\n' "$R2_ACCESS_KEY_ID"
+              printf 'R2_SECRET_ACCESS_KEY=%s\n' "$R2_SECRET_ACCESS_KEY"
+            fi
+            if [[ -n "${R2_PRIVATE_ARCHIVE_BUCKET:-}" ]]; then
+              printf 'R2_PRIVATE_ARCHIVE_BUCKET=%s\n' "$R2_PRIVATE_ARCHIVE_BUCKET"
+            fi
+            if [[ -n "${STORAGEBOX_SFTP_HOST:-}" ]]; then
+              printf 'STORAGEBOX_SFTP_HOST=%s\n' "$STORAGEBOX_SFTP_HOST"
+              printf 'STORAGEBOX_SFTP_PORT=%s\n' "${STORAGEBOX_SFTP_PORT:-23}"
+              printf 'STORAGEBOX_SFTP_USER=%s\n' "$STORAGEBOX_SFTP_USER"
+              printf 'STORAGEBOX_SFTP_PASSWORD=%s\n' "$STORAGEBOX_SFTP_PASSWORD"
+              printf 'STORAGEBOX_SFTP_DIRECTORY=%s\n' "$STORAGEBOX_SFTP_DIRECTORY"
+            fi
+          } >> "$secrets_tmp"
 
           remote_archive="${REMOTE_IMAGE_DIR}/${ARCHIVE_NAME}"
+          ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" \
+            "mkdir -p '$REMOTE_IMAGE_DIR' '$REMOTE_DIR/deploy' '$REMOTE_DIR/cm_daily/schema'"
+
+          rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" \
+            deploy/compose.yaml deploy/defaults.env deploy/analytics.env.example \
+            "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_DIR/deploy/"
+
+          rsync -az --chmod=F600 -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" \
+            "$secrets_tmp" "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_DIR/deploy/ci-secrets.env"
+
+          rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" \
+            cm_daily/schema/cm_analytics.sql \
+            "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_DIR/cm_daily/schema/cm_analytics.sql"
+
+          rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" \
+            "${{ runner.temp }}/${ARCHIVE_NAME}" "$DEPLOY_USER@$DEPLOY_HOST:$remote_archive"
+
           remote_env=(
             "ARCHIVE=$(printf '%q' "$remote_archive")"
-            "IMAGE_TAG=$(printf '%q' "$IMAGE_TAG")"
-            "DEPLOY_TARGET=$(printf '%q' "$DEPLOY_TARGET")"
+            "REMOTE_DIR=$(printf '%q' "$REMOTE_DIR")"
+            "STATS_IMAGE=$(printf '%q' "$STATS_IMAGE")"
+            "CM_DAILY_IMAGE=$(printf '%q' "$CM_DAILY_IMAGE")"
+            "DEPLOY_SERVICES=$(printf '%q' "$DEPLOY_SERVICES")"
+            "APPLY_SCHEMA=$(printf '%q' "$APPLY_SCHEMA")"
+            "RUN_STATISTICS_NOW=$(printf '%q' "$RUN_STATISTICS_NOW")"
             "DATASET_VERSION=$(printf '%q' "$DATASET_VERSION")"
             "LIMIT=$(printf '%q' "$LIMIT")"
             "WORKER_THREADS=$(printf '%q' "$WORKER_THREADS")"
             "BATCH_ROWS=$(printf '%q' "$BATCH_ROWS")"
-            "RUN_STATISTICS_NOW=$(printf '%q' "$RUN_STATISTICS_NOW")"
-            "ENV_FILE=$(printf '%q' "$ENV_FILE")"
-            "PROD_FRONTEND_ROOT=$(printf '%q' "$PROD_FRONTEND_ROOT")"
-            "BETA_FRONTEND_ROOT=$(printf '%q' "$BETA_FRONTEND_ROOT")"
-            "STATISTICS_RELATIVE_DIR=$(printf '%q' "$STATISTICS_RELATIVE_DIR")"
+            "CM_ONE_SHOT=$(printf '%q' "$CM_ONE_SHOT")"
           )
-
-          ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p '$REMOTE_IMAGE_DIR'"
-          rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "${{ runner.temp }}/${ARCHIVE_NAME}" "$DEPLOY_USER@$DEPLOY_HOST:$remote_archive"
 
           ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "${remote_env[*]} bash -s" <<'REMOTE_SCRIPT'
           set -euo pipefail
+          cd "$REMOTE_DIR"
 
-          archive="$ARCHIVE"
-          image_tag="$IMAGE_TAG"
-          deploy_target="$DEPLOY_TARGET"
-          dataset_version="${DATASET_VERSION:-}"
-          limit="${LIMIT:-}"
-          worker_threads="${WORKER_THREADS:-3}"
-          batch_rows="${BATCH_ROWS:-100000}"
-          run_statistics_now="${RUN_STATISTICS_NOW:-false}"
-          container_name="umamoe-statistics-${deploy_target}"
-          env_file="$ENV_FILE"
-          prod_frontend_root="$PROD_FRONTEND_ROOT"
-          beta_frontend_root="$BETA_FRONTEND_ROOT"
-          statistics_relative_dir="$STATISTICS_RELATIVE_DIR"
+          gzip -dc "$ARCHIVE" | docker load
+          rm -f "$ARCHIVE"
 
-          case "$deploy_target" in
-            beta)
-              target_roots="$beta_frontend_root"
-              ;;
-            production)
-              target_roots="$prod_frontend_root"
-              ;;
+          (umask 077; : > deploy/.images.env)
+          {
+            printf 'STATS_IMAGE=%s\n' "$STATS_IMAGE"
+            printf 'CM_DAILY_IMAGE=%s\n' "$CM_DAILY_IMAGE"
+          } >> deploy/.images.env
+
+          compose() {
+            docker compose -f deploy/compose.yaml --env-file deploy/.images.env "$@"
+          }
+
+          # Verify resource service reachability on the vSwitch before switching live containers.
+          compose run --rm -e CM_RUN_MODE=fetch-resources cm-daily
+
+          if [[ "$APPLY_SCHEMA" == "true" ]]; then
+            compose run --rm --entrypoint python cm-daily -m cm_daily.apply_schema
+          fi
+
+          case "$DEPLOY_SERVICES" in
             both)
-              target_roots="$beta_frontend_root $prod_frontend_root"
+              services=(team-stadium-stats cm-daily)
+              ;;
+            team-stadium-stats|cm-daily)
+              services=("$DEPLOY_SERVICES")
               ;;
             *)
-              echo "Unsupported deploy target: $deploy_target" >&2
+              echo "Unsupported deploy_services: $DEPLOY_SERVICES" >&2
               exit 1
               ;;
           esac
 
-          gzip -dc "$archive" | docker load
+          compose up -d --no-build "${services[@]}"
 
-          if [ ! -f "$env_file" ]; then
-            echo "Missing statistics env file: $env_file" >&2
-            exit 1
+          if [[ "$RUN_STATISTICS_NOW" == "true" ]]; then
+            extra_args=(-e UMAMOE_RUN_MODE=once -e "UMAMOE_WORKER_THREADS=$WORKER_THREADS" -e "UMAMOE_BATCH_ROWS=$BATCH_ROWS")
+            if [[ -n "$DATASET_VERSION" ]]; then
+              extra_args+=(-e "UMAMOE_DATASET_VERSION=$DATASET_VERSION")
+            fi
+            if [[ -n "$LIMIT" ]]; then
+              extra_args+=(-e "UMAMOE_LIMIT=$LIMIT")
+            fi
+            compose run --rm "${extra_args[@]}" team-stadium-stats
           fi
 
-          docker_args=(
-            run -d
-            --restart unless-stopped
-            --name "$container_name"
-            --add-host host.docker.internal:host-gateway
-            --env-file "$env_file"
-            -e "UMAMOE_RUN_MODE=scheduled"
-            -e "UMAMOE_RUN_ON_START=$run_statistics_now"
-            -e "UMAMOE_SCHEDULE_TZ=Asia/Tokyo"
-            -e "UMAMOE_SCHEDULE_DAY=6"
-            -e "UMAMOE_SCHEDULE_HOUR=0"
-            -e "UMAMOE_SCHEDULE_MINUTE=0"
-            -e "UMAMOE_TARGET_ROOTS=$target_roots"
-            -e "UMAMOE_STATISTICS_RELATIVE_DIR=$statistics_relative_dir"
-            -e "UMAMOE_WORKER_THREADS=$worker_threads"
-            -e "UMAMOE_BATCH_ROWS=$batch_rows"
-          )
-
-          if [ -n "$dataset_version" ]; then
-            docker_args+=(-e "UMAMOE_RUN_ON_START_DATASET_VERSION=$dataset_version")
+          if [[ "$CM_ONE_SHOT" != "none" ]]; then
+            compose run --rm -e "CM_RUN_MODE=$CM_ONE_SHOT" cm-daily
           fi
 
-          if [ -n "$limit" ]; then
-            docker_args+=(-e "UMAMOE_RUN_ON_START_LIMIT=$limit")
-          fi
-
-          for target_root in $target_roots; do
-            mkdir -p "$target_root/$statistics_relative_dir"
-            docker_args+=(-v "$target_root:$target_root")
+          sleep 3
+          for svc in "${services[@]}"; do
+            cname="umamoe-${svc}"
+            if [[ "$(docker inspect -f '{{.State.Running}}' "$cname")" != "true" ]]; then
+              echo "Container $cname exited after startup." >&2
+              docker logs --tail 50 "$cname" >&2 || true
+              exit 1
+            fi
+            docker logs --tail 25 "$cname" || true
           done
 
-          docker rm -f "$container_name" >/dev/null 2>&1 || true
-          docker "${docker_args[@]}" "$image_tag"
-          sleep 3
-
-          if [ "$(docker inspect -f '{{.State.Running}}' "$container_name")" != "true" ]; then
-            echo "Statistics scheduler container exited after startup." >&2
-            docker logs "$container_name" >&2 || true
-            exit 1
-          fi
-
-          docker logs --tail 25 "$container_name" || true
-
-          rm -f "$archive"
           docker image prune -f --filter "until=168h" >/dev/null 2>&1 || true
           REMOTE_SCRIPT

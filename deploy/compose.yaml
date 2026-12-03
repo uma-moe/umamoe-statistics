@@ -1,0 +1,59 @@
+services:
+  team-stadium-stats:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: ${STATS_IMAGE:-umamoe-statistics-generator:local}
+    container_name: umamoe-team-stadium-stats
+    cgroup_parent: umamoe-analytics.slice
+    restart: unless-stopped
+    env_file:
+      - path: ./defaults.env
+        required: true
+      - path: ./ci-secrets.env
+        required: false
+      - path: ./analytics.env
+        required: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    volumes:
+      - /srv/uma-analytics/state/team-stadium:/var/lib/umamoe-analytics/team-stadium
+
+  cm-daily:
+    build:
+      context: ..
+      dockerfile: Dockerfile.cm-daily
+    image: ${CM_DAILY_IMAGE:-umamoe-cm-daily:local}
+    container_name: umamoe-cm-daily
+    cgroup_parent: umamoe-analytics.slice
+    restart: unless-stopped
+    env_file:
+      - path: ./defaults.env
+        required: true
+      - path: ./ci-secrets.env
+        required: false
+      - path: ./analytics.env
+        required: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    volumes:
+      - /srv/uma-analytics/state/cm:/var/lib/umamoe-analytics/cm
+      - type: bind
+        source: ${STORAGEBOX_MOUNT:-/mnt/storagebox}
+        target: /mnt/storagebox
+        bind:
+          propagation: rslave

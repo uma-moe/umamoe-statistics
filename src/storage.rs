@@ -5,7 +5,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::r2::DEFAULT_LOCAL_BASE_PATH_PREFIX;
 use crate::statistics::{DATA_FORMAT, DATA_FORMAT_VERSION};
+
 pub(crate) fn updateMasterIndex(
     output_root: &Path,
     dataset_version: &str,
@@ -20,10 +22,36 @@ pub(crate) fn updateMasterIndex(
         json!({"datasets": [], "last_updated": generated_at})
     };
 
+    mergeMasterIndex(
+        &mut master,
+        dataset_version,
+        dataset_name,
+        generated_at,
+        DEFAULT_LOCAL_BASE_PATH_PREFIX,
+        index,
+    )?;
+    writeJsonPlain(&path, &master)
+}
+
+pub(crate) fn mergeMasterIndex(
+    master: &mut Value,
+    dataset_version: &str,
+    dataset_name: &str,
+    generated_at: &str,
+    base_path_prefix: &str,
+    index: Value,
+) -> Result<()> {
+    let trimmed_prefix = base_path_prefix.trim_end_matches('/');
+    let base_path = if trimmed_prefix.is_empty() {
+        format!("/{dataset_version}")
+    } else {
+        format!("{trimmed_prefix}/{dataset_version}")
+    };
+
     let datasets = master
         .get_mut("datasets")
         .and_then(Value::as_array_mut)
-        .ok_or_else(|| anyhow!("{} does not contain a datasets array", path.display()))?;
+        .ok_or_else(|| anyhow!("master index does not contain a datasets array"))?;
     datasets.retain(|entry| entry.get("id").and_then(Value::as_str) != Some(dataset_version));
     datasets.push(json!({
         "id": dataset_version,
@@ -32,7 +60,7 @@ pub(crate) fn updateMasterIndex(
         "format": DATA_FORMAT,
         "format_version": DATA_FORMAT_VERSION,
         "date": generated_at,
-        "basePath": format!("/assets/statistics/{dataset_version}"),
+        "basePath": base_path,
         "index": index
     }));
     datasets.sort_by(|left, right| {
@@ -44,7 +72,7 @@ pub(crate) fn updateMasterIndex(
         right_date.cmp(left_date)
     });
     master["last_updated"] = json!(generated_at);
-    writeJsonPlain(&path, &master)
+    Ok(())
 }
 
 pub(crate) fn writeJsonPlain(path: &Path, value: &Value) -> Result<()> {
@@ -85,7 +113,7 @@ fn gzipPath(path: &Path) -> PathBuf {
     }
 }
 
-fn gzipBytes(bytes: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn gzipBytes(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
     encoder.write_all(bytes)?;
     encoder.finish().map_err(Into::into)
@@ -157,4 +185,38 @@ fn readJson(path: &Path) -> Result<Value> {
         .read_to_string(&mut content)
         .with_context(|| format!("decompress {}", gz_path.display()))?;
     serde_json::from_str(&content).with_context(|| format!("parse {}", gz_path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mergeMasterIndexInsertsReplacesAndSortsNewestFirst() {
+        let mut master = json!({
+            "datasets": [
+                { "id": "2026-11-01", "date": "2026-11-01T00:00:00Z" },
+                { "id": "2026-12-01", "date": "2026-12-01T00:00:00Z" }
+            ],
+            "last_updated": "2026-12-01T00:00:00Z"
+        });
+
+        mergeMasterIndex(
+            &mut master,
+            "2026-12-01",
+            "Statistics 2026-12-01",
+            "2026-12-02T00:00:00Z",
+            "/statistics",
+            json!({ "total": 42 }),
+        )
+        .unwrap();
+
+        let datasets = master["datasets"].as_array().unwrap();
+        assert_eq!(datasets.len(), 2);
+        assert_eq!(datasets[0]["id"], "2026-12-01");
+        assert_eq!(datasets[0]["basePath"], "/statistics/2026-12-01");
+        assert_eq!(datasets[0]["index"]["total"], 42);
+        assert_eq!(datasets[1]["id"], "2026-11-01");
+        assert_eq!(master["last_updated"], "2026-12-02T00:00:00Z");
+    }
 }
