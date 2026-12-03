@@ -280,7 +280,109 @@ def freeze_cutoff(date,override=None):
  assert default<=value<=dt.datetime.now(dt.UTC),'Cutoff must be between 08:00 UTC and now'
  return value.isoformat().replace('+00:00','Z')
 
-def freeze(db,date,preview=False,cutoff_override=None):
+def _delete_snapshot_for_overwrite(cursor,sid):
+ cursor.execute('DELETE FROM cm_daily_priors WHERE snapshot_id=%s',(sid,))
+ cursor.execute('DELETE FROM simulation_aggregate_payloads WHERE snapshot_id=%s',(sid,))
+ cursor.execute('DELETE FROM simulation_teams WHERE snapshot_id=%s',(sid,))
+ cursor.execute('DELETE FROM simulation_builds WHERE snapshot_id=%s',(sid,))
+ cursor.execute('DELETE FROM simulation_snapshots WHERE snapshot_id=%s',(sid,))
+
+def _restore_known_teams_before_date(cursor,campaign,date):
+ """Roll back known/benched/review history to the end of the latest earlier study date."""
+ cursor.execute('DELETE FROM cm_team_reviews WHERE campaign_id=%s AND last_reviewed_at>=%s',(campaign,date))
+ cursor.execute('DELETE FROM cm_benched_teams WHERE campaign_id=%s AND benched_at>=%s',(campaign,date))
+ cursor.execute('DELETE FROM cm_known_teams WHERE campaign_id=%s AND first_evaluated_at>=%s',(campaign,date))
+ cursor.execute('''SELECT viewer_id,signature FROM cm_known_teams
+  WHERE campaign_id=%s AND (last_evaluated_at>=%s OR benched_at>=%s)
+  ORDER BY viewer_id,signature''',(campaign,date,date))
+ affected=cursor.fetchall()
+ if not affected:return 0
+ cursor.execute('''SELECT study_date,snapshot_id,priors FROM cm_daily_priors
+  WHERE campaign_id=%s AND study_date<%s ORDER BY study_date DESC''',(campaign,date))
+ prior_days=cursor.fetchall()
+ assert prior_days,f'Cannot restore pre-{date} known teams for {campaign}: no earlier cm_daily_priors found'
+ prev_date,prev_sid,_=prior_days[0]
+ cursor.execute('''SELECT state FROM cm_selection_state
+  WHERE campaign_id=%s AND study_date=%s ORDER BY campaign_start DESC LIMIT 1''',(campaign,prev_date))
+ sel_row=cursor.fetchone()
+ excluded_evidence={}
+ if sel_row and isinstance(sel_row[0],dict):
+  for entry in sel_row[0].get('excludedTeams',[]):
+   excluded_evidence[(str(entry['viewerId']),entry['signature'])]=entry
+ latest_eval={}
+ latest_bench={}
+ for prior_date,_,priors in prior_days:
+  for owner in priors.get('owners',[]):
+   viewer=str(owner['viewerId'])
+   for ev in owner.get('publicationEvidence',[]):
+    key=(viewer,ev['signature'])
+    if key not in latest_eval:latest_eval[key]=(prior_date,ev['teamId'])
+   for ev in owner.get('benchedEvidence',[]):
+    key=(viewer,ev['signature'])
+    if key not in latest_bench:latest_bench[key]=(prior_date,ev)
+ restored=0
+ for viewer,signature in affected:
+  key=(str(viewer),signature)
+  assert key in latest_eval,f'Missing pre-{date} evaluation history for {campaign} {viewer}/{signature}'
+  last_eval_date,prev_team_id=latest_eval[key]
+  cursor.execute('''SELECT team_id,display_name,member_build_ids,member_card_ids,member_chara_ids,member_styles,
+   search_document,evaluation_races,team_wins,member_wins,COALESCE(evaluation_snapshot_id,snapshot_id),
+   is_benched,bench_reason,bench_date
+   FROM simulation_teams WHERE snapshot_id=%s AND team_id=%s''',(prev_sid,prev_team_id))
+  row=cursor.fetchone()
+  assert row,f'Missing pre-{date} team {prev_team_id} in snapshot {prev_sid}'
+  team={'teamId':row[0],'displayName':row[1],'memberBuildIds':row[2],'memberCardIds':row[3],
+        'memberCharaIds':row[4],'memberStyles':row[5],'searchDocument':row[6],
+        'evaluationRaces':row[7],'teamWins':row[8],'memberWins':row[9],'evaluationSnapshotId':row[10]}
+  cursor.execute('''SELECT build_id,input,popularity_score,card_id,chara_id,running_style,display_name,public_data
+   FROM simulation_builds WHERE snapshot_id=%s AND build_id=ANY(%s) ORDER BY build_id''',(prev_sid,row[2]))
+  builds=[{'buildId':v[0],'input':v[1],'popularityScore':v[2],'cardId':v[3],'charaId':v[4],
+           'runningStyle':v[5],'displayName':v[6],'publicData':v[7]} for v in cursor.fetchall()]
+  assert {v['buildId'] for v in builds}==set(row[2]),f'Missing pre-{date} builds for {prev_team_id} in {prev_sid}'
+  is_benched=bool(row[11])
+  bench_reason=row[12] if is_benched else None
+  bench_date=(row[13] or (latest_bench[key][0] if key in latest_bench else last_eval_date)) if is_benched else None
+  evidence=None
+  if is_benched:
+   evidence=excluded_evidence.get(key) or (latest_bench[key][1] if key in latest_bench else None) or {
+    'signature':signature,'teamId':prev_team_id,'reason':bench_reason,'date':bench_date.isoformat() if hasattr(bench_date,'isoformat') else str(bench_date)}
+  cursor.execute('''UPDATE cm_known_teams SET last_evaluated_at=%s,is_benched=%s,benched_at=%s,reason=%s,
+   evidence=%s,team_data=%s,builds_data=%s,updated_at=now()
+   WHERE campaign_id=%s AND viewer_id=%s AND signature=%s''',
+   (last_eval_date,is_benched,bench_date,bench_reason,Json(evidence) if evidence is not None else None,
+    Json(team),Json(builds),campaign,viewer,signature))
+  if is_benched:
+   cursor.execute('''INSERT INTO cm_benched_teams(campaign_id,viewer_id,signature,benched_at,reason,evidence,team_data,builds_data)
+    VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
+    ON CONFLICT(campaign_id,viewer_id,signature) DO UPDATE SET benched_at=excluded.benched_at,reason=excluded.reason,
+     evidence=excluded.evidence,team_data=excluded.team_data,builds_data=excluded.builds_data,updated_at=now()''',
+    (campaign,viewer,signature,bench_date,bench_reason,Json(evidence),Json(team),Json(builds)))
+  restored+=1
+ return restored
+
+def reset_for_overwrite(db,date):
+ """Reset a campaign's latest study date for a clean rerun while keeping any live snapshot up until publish."""
+ root=safe_workspace(STATE_ROOT/'runs'/date)
+ with db:
+  with db.cursor() as c:
+   c.execute('''SELECT max(study_date) FROM (
+    SELECT study_date FROM cm_daily_runs WHERE campaign_id=%s
+    UNION ALL SELECT study_date FROM cm_daily_priors WHERE campaign_id=%s
+    UNION ALL SELECT study_date FROM cm_selection_state WHERE campaign_id=%s
+   ) dates WHERE study_date>%s''',(CAMPAIGN,CAMPAIGN,CAMPAIGN,date))
+   newer=c.fetchone()[0]
+   assert newer is None,f'Refusing to overwrite {CAMPAIGN} {date}: newer study date {newer} exists'
+   restored=_restore_known_teams_before_date(c,CAMPAIGN,date)
+   c.execute('DELETE FROM cm_selection_state WHERE campaign_id=%s AND study_date=%s',(CAMPAIGN,date))
+   c.execute('DELETE FROM cm_daily_runs WHERE campaign_id=%s AND study_date=%s',(CAMPAIGN,date))
+   removed_run=c.rowcount
+ removed_dir=False
+ if root.exists():
+  shutil.rmtree(root)
+  removed_dir=True
+ print(json.dumps({'date':date,'campaign':CAMPAIGN,'phase':'overwrite-reset','removedRunRow':bool(removed_run),'restoredKnownTeams':restored,'removedWorkspace':removed_dir}),flush=True)
+
+def freeze(db,date,preview=False,cutoff_override=None,overwrite=False):
  cutoff=freeze_cutoff(date,cutoff_override);root=safe_workspace(STATE_ROOT/'runs'/date)
  root.mkdir(parents=True,exist_ok=True)
  source=root/'captures';source.mkdir(exist_ok=True)
@@ -336,7 +438,7 @@ def freeze(db,date,preview=False,cutoff_override=None):
    prior=full_run_first_priors(prior,c.fetchall())
    write(root/'priors.json',prior)
    gen_hashes = {p.relative_to(provenance).as_posix():digest(p) for p in sorted(provenance.rglob('*')) if p.is_file()}
-   state={'date':date,'campaign':CAMPAIGN,'eventConfig':CONFIG,'phase':'frozen','publicationMode':'preview' if preview else 'live','selectionPolicy':'full-run-first-v1','pausedReviewPolicy':'competitive-v1','campaignStart':campaign_start,'campaignDay':campaign_day,'nonce':secrets.token_hex(5),'captures':len(hashes),'cutoff':cutoff,'policyHash':pol_hash,'jobs':{},'priorEngine':prior.get('engineIdentity'),'priorEngineBinary':prior.get('engineBinary'),'resourceVersion':frozen_res['version'],'resourceSha256':res_sha,'resourceDir':res_dir,'generatorSha256s':gen_hashes}
+   state={'date':date,'campaign':CAMPAIGN,'eventConfig':CONFIG,'phase':'frozen','publicationMode':'preview' if preview else 'live','selectionPolicy':'full-run-first-v1','pausedReviewPolicy':'competitive-v1','campaignStart':campaign_start,'campaignDay':campaign_day,'nonce':secrets.token_hex(5),'captures':len(hashes),'cutoff':cutoff,'policyHash':pol_hash,'jobs':{},'priorEngine':prior.get('engineIdentity'),'priorEngineBinary':prior.get('engineBinary'),'resourceVersion':frozen_res['version'],'resourceSha256':res_sha,'resourceDir':res_dir,'generatorSha256s':gen_hashes,**({'overwriteExisting':True} if overwrite else {})}
    c.execute('INSERT INTO cm_daily_runs(campaign_id,study_date,state) VALUES(%s,%s,%s)',(CAMPAIGN,date,Json(state)))
  print(json.dumps({'date':date,'frozenCaptures':len(hashes)}),flush=True)
  return state
@@ -640,6 +742,9 @@ def _publish_streaming(db,root,output,state,status,dry_run):
    with db.cursor() as c:
     c.execute("SET LOCAL statement_timeout = '5min'")
     c.execute('SELECT enabled,source_manifest_sha256,public_metadata FROM simulation_snapshots WHERE snapshot_id=%s',(sid,));existing=c.fetchone()
+    if existing and state.get('overwriteExisting'):
+     _delete_snapshot_for_overwrite(c,sid)
+     existing=None
     if existing:assert existing[1]==snapshot['sourceSha256'] and existing[2]==snapshot,'Existing snapshot differs; refusing to overwrite'
     if not existing:
      base=snapshot_base(CAMPAIGN)
@@ -730,6 +835,9 @@ def publish(db,root,output,state,status,dry_run=False):
   with db.cursor() as c:
    c.execute('SET LOCAL statement_timeout = \'5min\'')
    c.execute('SELECT enabled,source_manifest_sha256,public_metadata FROM simulation_snapshots WHERE snapshot_id=%s',(sid,));existing=c.fetchone()
+   if existing and state.get('overwriteExisting'):
+    _delete_snapshot_for_overwrite(c,sid)
+    existing=None
    if existing:assert existing[1]==snapshot['sourceSha256'] and existing[2]==snapshot,'Existing snapshot differs; refusing to overwrite'
    if not existing:
     base=snapshot_base(CAMPAIGN)
@@ -963,8 +1071,8 @@ def prepare_full_stage(db,root,state,prepare_only=False):
   print(json.dumps({'phase':'selection-checkpoint-ready','retiredScreeningBytes':freed}),flush=True)
  return screen,status,full
 
-def process(db,date,prepare_only=False,preview=False):
- state=freeze(db,date,preview);root=safe_workspace(STATE_ROOT/'runs'/date)
+def process(db,date,prepare_only=False,preview=False,overwrite=False):
+ state=freeze(db,date,preview,overwrite=True) if overwrite else freeze(db,date,preview);root=safe_workspace(STATE_ROOT/'runs'/date)
  assert state.get('eventConfig',CONFIG)==CONFIG,'Frozen event configuration changed'
  if state.get('phase') in ('complete','failed','preview-ready'):return
  # A completed, archived publication no longer depends on raw prescreen files.
@@ -1030,26 +1138,37 @@ def process(db,date,prepare_only=False,preview=False):
  print(json.dumps({'date':date,'complete':True,'intermediatesCleaned':True}),flush=True)
 
 def main():
- parser=argparse.ArgumentParser();parser.add_argument('--date');parser.add_argument('--prepare-only',action='store_true');parser.add_argument('--preview',action='store_true');parser.add_argument('--cutoff')
+ parser=argparse.ArgumentParser();parser.add_argument('--date');parser.add_argument('--prepare-only',action='store_true');parser.add_argument('--preview',action='store_true');parser.add_argument('--cutoff');parser.add_argument('--overwrite',action='store_true')
  mode=parser.add_mutually_exclusive_group();mode.add_argument('--freeze-only',action='store_true');mode.add_argument('--drain',action='store_true');args=parser.parse_args()
  if args.preview:assert args.date and not args.drain and not args.freeze_only,'Preview requires an explicit date and manual execution'
  if args.cutoff:assert args.date and args.freeze_only,'Explicit cutoff requires --date and --freeze-only'
+ if args.overwrite:assert not args.drain and not args.preview,'Overwrite cannot be combined with --drain or --preview'
  STATE_ROOT.mkdir(parents=True,exist_ok=True)
  today=dt.datetime.now(dt.UTC);date=args.date or (today.date() if today.hour>=8 else today.date()-dt.timedelta(days=1)).isoformat()
  assert dt.datetime.fromisoformat(date+'T08:00:00+00:00')<=today,'Cannot freeze a future cutoff'
  with contextlib.closing(connect()) as db:
   db.autocommit=True
   with db.cursor() as c:
-   c.execute('SELECT pg_try_advisory_lock(%s,%s)',(CONFIG['event_id'],801 if args.freeze_only else 800));assert c.fetchone()[0],'Daily job already running'
-   if args.drain or (not args.date and not args.freeze_only):
+   if args.overwrite:
+    locked=False
+    for attempt in range(10):
+     c.execute('SELECT pg_try_advisory_lock(%s,800) AND pg_try_advisory_lock(%s,801)',(CONFIG['event_id'],CONFIG['event_id']))
+     if c.fetchone()[0]:locked=True;break
+     c.execute('SELECT pg_advisory_unlock(%s,800),pg_advisory_unlock(%s,801)',(CONFIG['event_id'],CONFIG['event_id']))
+     if attempt<9:time.sleep(1)
+    assert locked,'Daily job already running; refusing to overwrite'
+   else:
+    c.execute('SELECT pg_try_advisory_lock(%s,%s)',(CONFIG['event_id'],801 if args.freeze_only else 800));assert c.fetchone()[0],'Daily job already running'
+   if not args.overwrite and (args.drain or (not args.date and not args.freeze_only)):
     c.execute("SELECT study_date::text FROM cm_daily_runs WHERE campaign_id=%s AND state->>'phase' NOT IN ('complete','failed','preview-ready') AND COALESCE(state->>'publicationMode','live')!='preview' ORDER BY study_date LIMIT 1",(CAMPAIGN,));unfinished=c.fetchone()
     if unfinished:date=unfinished[0]
     elif args.drain:return
   db.autocommit=False
   try:
-   if args.freeze_only:freeze(db,date,cutoff_override=args.cutoff)
+   if args.overwrite:reset_for_overwrite(db,date)
+   if args.freeze_only:freeze(db,date,cutoff_override=args.cutoff,overwrite=args.overwrite)
    else:
-    process(db,date,args.prepare_only,args.preview)
+    process(db,date,args.prepare_only,args.preview,overwrite=args.overwrite)
     if not args.prepare_only and not args.preview:
      try:retire_catalogues(db,apply=True)
      except Exception as error:

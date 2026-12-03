@@ -61,6 +61,7 @@ on:
         options:
           - none
           - freeze
+          - overwrite-freeze
           - drain
           - once
           - ingest-only
@@ -457,6 +458,10 @@ jobs:
 
           if [[ "$CM_ONE_SHOT" != "none" ]]; then
             compose run --rm -T -e "CM_RUN_MODE=$CM_ONE_SHOT" cm-daily </dev/null
+            if [[ "$CM_ONE_SHOT" == "overwrite-freeze" ]] && [[ "$(docker inspect -f '{{.State.Running}}' umamoe-cm-daily 2>/dev/null || true)" == "true" ]]; then
+              echo "=== Restarting cm-daily to drain overwritten run ==="
+              compose restart cm-daily </dev/null
+            fi
           fi
 
           echo "=== Verifying containers ==="

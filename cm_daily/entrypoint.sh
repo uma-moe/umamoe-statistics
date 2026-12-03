@@ -32,6 +32,14 @@ run_freeze() {
     fi
 }
 
+run_overwrite_freeze() {
+    if [ -n "${CM_STUDY_DATE:-}" ]; then
+        python -m cm_daily.daily_sequence --freeze-only --overwrite --date "$CM_STUDY_DATE"
+    else
+        python -m cm_daily.daily_sequence --freeze-only --overwrite
+    fi
+}
+
 run_drain() {
     python -m cm_daily.daily_sequence --drain
 }
@@ -48,11 +56,18 @@ case "$MODE" in
     freeze)
         run_freeze
         ;;
+    overwrite-freeze)
+        run_overwrite_freeze
+        ;;
     drain)
         run_drain
         ;;
     once)
         run_freeze
+        run_drain
+        ;;
+    overwrite-once)
+        run_overwrite_freeze
         run_drain
         ;;
     scheduled)
