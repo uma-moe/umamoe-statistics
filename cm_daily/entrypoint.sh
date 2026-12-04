@@ -94,6 +94,9 @@ case "$MODE" in
         fi
         run_drain
         ;;
+    backfill)
+        run_interruptible python -u -m cm_daily.backfill_catalogue
+        ;;
     scheduled)
         last_freeze_date=""
         while [ "$STOPPED" -eq 0 ]; do

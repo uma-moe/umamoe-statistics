@@ -127,6 +127,7 @@ def publish_usage_and_activate_manifest(
     snapshot_meta: dict,
     usage_payload: dict | None = None,
     *,
+    published_at: str | None = None,
     client=None,
     bucket: str | None = None,
     prefix: str | None = None,
@@ -162,7 +163,7 @@ def publish_usage_and_activate_manifest(
     entry = {
         **snapshot_meta,
         "basePath": f"/{base_key}",
-        "publishedAt": dt.datetime.now(dt.UTC).isoformat(),
+        "publishedAt": published_at or dt.datetime.now(dt.UTC).isoformat(),
     }
     snapshots = [s for s in manifest.get("snapshots", []) if s.get("snapshotId") != sid]
     snapshots.insert(0, entry)
