@@ -10,8 +10,9 @@ const stagePath = resolve(process.argv[2] ?? '');
 const output = resolve(process.argv[3] ?? '');
 assert.ok(stagePath && output, 'Usage: node build-catalogue-publication.mjs <stage.sqlite> <output-dir>');
 
-const budget = Number(process.env.CM20_FULL_BUDGET ?? 10_000_000);
-assert.ok(Number.isInteger(budget) && budget > 0, `Invalid CM20_FULL_BUDGET: ${budget}`);
+const rawBudget = (process.env.CM_FULL_BUDGET || process.env.CM20_FULL_BUDGET || '30000000').trim();
+const budget = Number(rawBudget);
+assert.ok(Number.isInteger(budget) && budget > 0, `Invalid CM_FULL_BUDGET/CM20_FULL_BUDGET: ${rawBudget}`);
 const basename = process.env.CM20_JOB_BASENAME ?? '-umamoe-backfill-publication';
 assert.match(basename, /^-[a-z0-9-]+$/);
 

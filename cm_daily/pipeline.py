@@ -1,6 +1,6 @@
 """Private, resumable CM20 daily pipeline. Credentials are environment-only.
 
-No publication or remote cleanup occurs before all 10m outcomes are verified.
+No publication or remote cleanup occurs before all full-run outcomes are verified.
 SQLite schedules/results are ephemeral; compact daily datasets are permanent.
 """
 from __future__ import annotations
@@ -30,11 +30,27 @@ CONFIG = CAMPAIGNS[CAMPAIGN]
 STATE_ROOT = campaign_root(CAMPAIGN)
 NODE = os.environ.get('CM20_NODE') or shutil.which('node') or 'node'
 POLICY = 'cm20-paired-racing-v8-gap-retire-1pp-cap3-competitive-two-stage-3m-20261005'
+DEFAULT_FULL_BUDGET = 30_000_000
 BENCH_INTERVAL_BUFFER = .01
 MAX_RETAINED_TEAMS_PER_OWNER = 3
 LEGACY_MAX_RETAINED_TEAMS_PER_OWNER = 4
 ZERO_WIN_REASON = 'zero wins in full publication run'
 WEAK_POOL_REASON = '95% upper win-rate bound below 1.0%; no wins outside closed weak pool'
+def configured_full_budget():
+ raw=(os.environ.get('CM_FULL_BUDGET') or os.environ.get('CM20_FULL_BUDGET') or '').strip()
+ if not raw:return DEFAULT_FULL_BUDGET
+ value=int(raw)
+ assert value>0,f'CM_FULL_BUDGET/CM20_FULL_BUDGET must be positive, got {raw!r}'
+ return value
+def expected_full_races(state,fallback=None):
+ races=state.get('fullBudget') or state.get('jobs',{}).get('full',{}).get('races') or fallback
+ assert isinstance(races,int) and not isinstance(races,bool) and races>0,f'Invalid full race budget: {races!r}'
+ return races
+def format_race_count(races):
+ if races>=1_000_000 and races%100_000==0:
+  millions=races/1_000_000
+  return f'{int(millions) if millions.is_integer() else f"{millions:.1f}"} million races'
+ return f'{races:,} races'
 def _campaign_num(campaign):
  m = re.fullmatch(r'cm(\d+)', campaign or CAMPAIGN)
  return int(m.group(1)) if m else 0
@@ -144,7 +160,7 @@ def retain_full_input(root,state):
  retain_date=os.environ.get('CM20_RETAIN_FULL_INPUT_DATE')
  if retain_date!=state['date']:return None
  assert re.fullmatch(r'\d{4}-\d{2}-\d{2}',retain_date),'Invalid retained-input date'
- record=state.get('jobs',{}).get('full');assert record and record['races']==10_000_000
+ record=state.get('jobs',{}).get('full');assert record and record['races']==expected_full_races(state,record.get('races'))
  source=root/'full'/record['localFilename']
  assert source.name.endswith('.sqlite.gz') and source.is_file()
  assert digest(source)==record['sha256'],'Full input changed before retention'
@@ -482,7 +498,7 @@ def freeze(db,date,preview=False,cutoff_override=None,overwrite=False):
    prior=full_run_first_priors(prior,c.fetchall())
    write(root/'priors.json',prior)
    gen_hashes = {p.relative_to(provenance).as_posix():digest(p) for p in sorted(provenance.rglob('*')) if p.is_file()}
-   state={'date':date,'campaign':CAMPAIGN,'eventConfig':CONFIG,'phase':'frozen','publicationMode':'preview' if preview else 'live','selectionPolicy':'full-run-first-v1','pausedReviewPolicy':'competitive-v1','campaignStart':campaign_start,'campaignDay':campaign_day,'nonce':secrets.token_hex(5),'captures':len(hashes),'cutoff':cutoff,'policyHash':pol_hash,'jobs':{},'priorEngine':prior.get('engineIdentity'),'priorEngineBinary':prior.get('engineBinary'),'resourceVersion':frozen_res['version'],'resourceSha256':res_sha,'resourceDir':res_dir,'generatorSha256s':gen_hashes,**({'overwriteExisting':True} if overwrite else {})}
+   state={'date':date,'campaign':CAMPAIGN,'eventConfig':CONFIG,'phase':'frozen','publicationMode':'preview' if preview else 'live','selectionPolicy':'full-run-first-v1','pausedReviewPolicy':'competitive-v1','campaignStart':campaign_start,'campaignDay':campaign_day,'fullBudget':configured_full_budget(),'nonce':secrets.token_hex(5),'captures':len(hashes),'cutoff':cutoff,'policyHash':pol_hash,'jobs':{},'priorEngine':prior.get('engineIdentity'),'priorEngineBinary':prior.get('engineBinary'),'resourceVersion':frozen_res['version'],'resourceSha256':res_sha,'resourceDir':res_dir,'generatorSha256s':gen_hashes,**({'overwriteExisting':True} if overwrite else {})}
    c.execute('INSERT INTO cm_daily_runs(campaign_id,study_date,state) VALUES(%s,%s,%s)',(CAMPAIGN,date,Json(state)))
  print(json.dumps({'date':date,'frozenCaptures':len(hashes)}),flush=True)
  return state
@@ -773,7 +789,8 @@ def materialize_known_teams(cursor,sid,players,current_signatures):
 def _publish_streaming(db,root,output,state,status,dry_run):
  """Publish one team shard at a time; memory is independent of build JSON size."""
  snapshot=read(output/'manifest.json')['snapshots'][0];sid=snapshot['snapshotId'];folder=output/'data'/sid
- report=read(output/'validation.json');assert report['races']==10_000_000 and report['wins']==10_000_000 and report['runnerExposures']==90_000_000
+ report=read(output/'validation.json');expected_races=expected_full_races(state,report.get('races'))
+ assert report['races']==expected_races and report['wins']==expected_races and report['runnerExposures']==expected_races*9
  if not dry_run:assert read(output/'archive.json')['snapshotId']==sid
  card_names=read(folder/'summary.json')['cards'];private_path=output/'snapshot-inputs.private.sqlite'
  full_players,full_catalog=_catalog_rows(root/'full');screen_players,screen_catalog=_catalog_rows(root/state['screenFolder'])
@@ -810,7 +827,7 @@ def _publish_streaming(db,root,output,state,status,dry_run):
      if not existing:
       if build_rows:execute_values(c,'INSERT INTO simulation_builds(snapshot_id,build_id,input,popularity_score,card_id,chara_id,running_style,display_name,public_data) VALUES %s ON CONFLICT DO NOTHING',build_rows,page_size=250)
       if team_rows:execute_values(c,'INSERT INTO simulation_teams(snapshot_id,team_id,owner_key,display_name,member_build_ids,member_card_ids,member_chara_ids,member_styles,search_document,evaluation_races,team_wins,member_wins) VALUES %s',team_rows,page_size=150)
-    assert team_count==report['teams'] and exposures==30_000_000 and wins==10_000_000
+    assert team_count==report['teams'] and exposures==expected_races*3 and wins==expected_races
     if not existing:
      execute_values(c,'INSERT INTO simulation_aggregate_payloads(snapshot_id,aggregate_key,payload) VALUES %s',aggregates,page_size=20)
     evidence={}
@@ -822,7 +839,7 @@ def _publish_streaming(db,root,output,state,status,dry_run):
      selected[owner],benched[owner]=publication_selection(values,MAX_RETAINED_TEAMS_PER_OWNER if state.get('selectionPolicy')=='full-run-first-v1' else LEGACY_MAX_RETAINED_TEAMS_PER_OWNER)
      assert selected[owner]
     priors={'date':state['date'],'policyHash':state['policyHash'],'engineIdentity':identity(status),'engineBinary':status['binary'],'engineResources':status['resources'],'owners':[{'viewerId':screen_players[owner],'catalogueSignatures':sorted(signatures),'selectedSignatures':sorted(selected[owner]),'publicationEvidence':evidence[owner],'benchedEvidence':benched[owner]} for owner,signatures in owned.items()]}
-    c.execute('SELECT count(*),sum(evaluation_races),sum(team_wins) FROM simulation_teams WHERE snapshot_id=%s AND NOT is_benched AND NOT is_historical',(sid,));assert c.fetchone()==(team_count,30_000_000,10_000_000)
+    c.execute('SELECT count(*),sum(evaluation_races),sum(team_wins) FROM simulation_teams WHERE snapshot_id=%s AND NOT is_benched AND NOT is_historical',(sid,));assert c.fetchone()==(team_count,expected_races*3,expected_races)
     current_signatures={str(owner['viewerId']):{v['signature'] for v in owner.get('publicationEvidence',[])} for owner in priors['owners']}
     evaluated_stored=persist_evaluated_teams(c,sid,priors) if not existing else 0
     newly_added=mark_new_teams(c,sid,priors) if not existing else 0
@@ -845,7 +862,8 @@ def publish(db,root,output,state,status,dry_run=False):
  assert state.get('publicationMode')!='preview' or dry_run,'Preview publication is forbidden; explicit review is required'
  if (output/'snapshot-inputs.private.sqlite').exists():return _publish_streaming(db,root,output,state,status,dry_run)
  snapshot=read(output/'manifest.json')['snapshots'][0];sid=snapshot['snapshotId'];folder=output/'data'/sid
- report=read(output/'validation.json');assert report['races']==10_000_000 and report['wins']==10_000_000 and report['runnerExposures']==90_000_000
+ report=read(output/'validation.json');expected_races=expected_full_races(state,report.get('races'))
+ assert report['races']==expected_races and report['wins']==expected_races and report['runnerExposures']==expected_races*9
  if not dry_run:assert read(output/'archive.json')['snapshotId']==sid
  inputs=read(output/'lobby-inputs.private.json')['teams']
  card_names=read(folder/'summary.json')['cards']
@@ -861,7 +879,7 @@ def publish(db,root,output,state,status,dry_run=False):
    builds[bid]=(sid,bid,Json(h),b['score'],card,card//100,b['racingStyle'],name,Json({k:v for k,v in b.items() if k!='id'}))
   assert t['n']>0 and sum(t['memberWins'])==t['wins']<=t['n']
   teams.append((sid,tid,t['owner']['id'],' / '.join(names),ids,[b['card'] for b in t['members']],[b['chara'] for b in t['members']],[b['style'] for b in t['members']],' '.join(names+[str(b['card']) for b in t['members']]).lower(),t['n'],t['wins'],t['memberWins']))
- assert sum(t[9] for t in teams)==30_000_000 and sum(t[10] for t in teams)==10_000_000
+ assert sum(t[9] for t in teams)==expected_races*3 and sum(t[10] for t in teams)==expected_races
  aggregates=_snapshot_aggregates(sid,folder,snapshot)
  # Priors are private selection state, never public owner/viewer mappings.
  players,screen_catalog=_catalog_rows(root/state['screenFolder']);_,full_catalog=_catalog_rows(root/'full');owned={}
@@ -889,7 +907,7 @@ def publish(db,root,output,state,status,dry_run=False):
     execute_values(c,'INSERT INTO simulation_builds(snapshot_id,build_id,input,popularity_score,card_id,chara_id,running_style,display_name,public_data) VALUES %s',list(builds.values()),page_size=250)
     execute_values(c,'INSERT INTO simulation_teams(snapshot_id,team_id,owner_key,display_name,member_build_ids,member_card_ids,member_chara_ids,member_styles,search_document,evaluation_races,team_wins,member_wins) VALUES %s',teams,page_size=150)
     execute_values(c,'INSERT INTO simulation_aggregate_payloads(snapshot_id,aggregate_key,payload) VALUES %s',aggregates,page_size=20)
-   c.execute('SELECT count(*),sum(evaluation_races),sum(team_wins) FROM simulation_teams WHERE snapshot_id=%s AND NOT is_benched AND NOT is_historical',(sid,));assert c.fetchone()==(len(teams),30_000_000,10_000_000)
+   c.execute('SELECT count(*),sum(evaluation_races),sum(team_wins) FROM simulation_teams WHERE snapshot_id=%s AND NOT is_benched AND NOT is_historical',(sid,));assert c.fetchone()==(len(teams),expected_races*3,expected_races)
    current_signatures={str(owner['viewerId']):{v['signature'] for v in owner.get('publicationEvidence',[])} for owner in priors['owners']}
    evaluated_stored=persist_evaluated_teams(c,sid,priors) if not existing else 0
    newly_added=mark_new_teams(c,sid,priors) if not existing else 0
@@ -1060,8 +1078,9 @@ def build_skill_assets(db,root,full,output,state):
  _clean_stale_partials(output)
  snapshot=read(output/'manifest.json')['snapshots'][0];sid=snapshot['snapshotId']
  validation=read(output/'validation.json');skills=output/'skills.private';ready=skills/'ready.private.json'
+ expected_races=expected_full_races(state,validation.get('races'))
  attached=output/'data'/sid/'skills'/'overview.json.gz'
- env={**os.environ,'BACKFILL_ROOT':str(root),'SIMDATA_DAILY_SKILLS':'1','SIMDATA_SKILL_RESULT_ROOT':str(full),
+ env={**os.environ,'CM_FULL_BUDGET':str(expected_races),'CM20_FULL_BUDGET':str(expected_races),'BACKFILL_ROOT':str(root),'SIMDATA_DAILY_SKILLS':'1','SIMDATA_SKILL_RESULT_ROOT':str(full),
   'SIMDATA_SKILL_OUTPUT':str(skills),'SIMDATA_CM_ID':CAMPAIGN,'BACKFILL_SNAPSHOT_ID':sid,
   'SIMDATA_SKILL_DECODER_DIR':str(root/'provenance'),
   'PYTHONPATH':str(root/'provenance')+os.pathsep+str(PKG_ROOT)+os.pathsep+os.environ.get('PYTHONPATH','')}
@@ -1074,7 +1093,7 @@ def build_skill_assets(db,root,full,output,state):
   snapshot=read(output/'manifest.json')['snapshots'][0]
  info=read(ready)
  assert snapshot.get('skillAnalysis',{}).get('schemaVersion')==2
- assert info['races']==validation['races']==10_000_000 and info['teams']==validation['teams']
+ assert info['races']==validation['races']==expected_races and info['teams']==validation['teams']
  assert info['skills']>0 and info['activations']>0 and attached.exists()
  details=list((output/'data'/sid/'skills'/'details').glob('*.json.gz'));assert len(details)==info['skills']
  validation['skillAnalysis']={'schemaVersion':2,'skills':info['skills'],'activations':info['activations'],'detailFiles':len(details),'complete':True}
@@ -1110,7 +1129,8 @@ def prepare_full_stage(db,root,state,prepare_only=False):
  full=root/'full';full.mkdir(exist_ok=True)
  if not (full/'manifest.json').exists():
   cleanup_generated(full)
-  run('build-cm20-publication.mjs',[full],CM20_SCREEN_ROOT=screen,CM20_SELECTION_OVERRIDE=root/'adaptive-selection.private.json' if state.get('selectionPolicy')=='adaptive-v1' else '',CM20_FULL_RUN_FIRST=int(state.get('selectionPolicy')=='full-run-first-v1'),CM20_JOB_BASENAME=remote_name(state,'full').removesuffix('.sqlite.gz'))
+  budget=expected_full_races(state,configured_full_budget())
+  run('build-cm20-publication.mjs',[full],CM_FULL_BUDGET=budget,CM20_FULL_BUDGET=budget,CM20_SCREEN_ROOT=screen,CM20_SELECTION_OVERRIDE=root/'adaptive-selection.private.json' if state.get('selectionPolicy')=='adaptive-v1' else '',CM20_FULL_RUN_FIRST=int(state.get('selectionPolicy')=='full-run-first-v1'),CM20_JOB_BASENAME=remote_name(state,'full').removesuffix('.sqlite.gz'))
  record_paused_reviews(db,root,state)
  if state.get('publicationMode')!='preview':
   selection_checkpoint(root,state,create=True)
@@ -1138,8 +1158,9 @@ def process(db,date,prepare_only=False,preview=False,overwrite=False):
   priors=publish(db,root,root/'snapshot',state,read(root/'full'/'remote-status.json'))
   persist_selection(db,root,state,priors)
  if not state.get('published'):
-  if state.get('phase')=='frozen':require_disk_space(STATE_ROOT,14*1024**3,'New daily run startup')
-  if not (root/'selection-checkpoint.json').exists() and shutil.disk_usage(STATE_ROOT).free<6*1024**3:raise RuntimeError('Need at least 6 GiB free for schedules/results; previous snapshot stays live')
+  budget=expected_full_races(state,configured_full_budget())
+  if state.get('phase')=='frozen':require_disk_space(STATE_ROOT,max(14*1024**3,budget*1500),'New daily run startup')
+  if not (root/'selection-checkpoint.json').exists():require_disk_space(STATE_ROOT,max(6*1024**3,budget*600),'Full schedule generation')
   os.environ['CM20_FROZEN_TOOL_ROOT']=str(root/'provenance'/'tools')
   os.environ['CM_RESOURCES_DIR']=state['resourceDir']
   os.environ['CM_RESOURCE_BUNDLE_SHA256']=state['resourceSha256']
@@ -1155,7 +1176,8 @@ def process(db,date,prepare_only=False,preview=False,overwrite=False):
   output=root/'snapshot'
   _clean_stale_partials(output)
   if not (output/'validation.json').exists():
-   env={**os.environ,**campaign_environment(CAMPAIGN),'CM20_RESULT_ROOT':str(full),'CM20_OUTPUT_ROOT':str(output),'CM20_SNAPSHOT_ID':CAMPAIGN+'-'+date,'CM20_STUDY_DATE':date,'CM20_SNAPSHOT_LABEL':CAMPAIGN.upper()+' · '+date+' · 10 million races'}
+   expected_races=expected_full_races(state,final_status.get('races_completed'))
+   env={**os.environ,**campaign_environment(CAMPAIGN),'CM_FULL_BUDGET':str(expected_races),'CM20_FULL_BUDGET':str(expected_races),'CM20_RESULT_ROOT':str(full),'CM20_OUTPUT_ROOT':str(output),'CM20_SNAPSHOT_ID':CAMPAIGN+'-'+date,'CM20_STUDY_DATE':date,'CM20_SNAPSHOT_LABEL':CAMPAIGN.upper()+' · '+date+' · '+format_race_count(expected_races)}
    _run_subprocess([os.environ.get('CM20_PYTHON',os.sys.executable),'-u',str(root/'provenance'/'tools'/'build-cm20-local-preview.py')],cwd=PKG_ROOT,env=env)
   run('finalize-cm20-local-preview.mjs',CM20_OUTPUT_ROOT=output,CM20_RESULT_ROOT=full)
   build_skill_assets(db,root,full,output,state)

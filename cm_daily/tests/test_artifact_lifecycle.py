@@ -144,4 +144,26 @@ class ArtifactLifecycleTests(unittest.TestCase):
   self.assertEqual(calls,[])
   self.assertEqual(state['phase'],'skill-assets-ready')
 
+ def test_checkpoints_follow_frozen_30m_budget_and_reject_mismatches(self):
+  full,record=self.stage('full',races=30_000_000);screen,_=self.stage('screen',races=3_000_000)
+  (full/'-input.sqlite').write_bytes(b'frozen 30m input')
+  manifest=read(full/'manifest.json');manifest['sqliteSha256']=digest(full/'-input.sqlite');write(full/'manifest.json',manifest)
+  write(full/'schedule-verification.json',{'races':30_000_000,'allGeneratedTriplesDistinctPlayers':True,
+   'playerQuotasVerified':True,'withinPlayerIdeaQuotasVerified':True,'foreignKeysValid':True,'sqliteIntegrity':'ok'})
+  write(full/'selection.json',{'selected':[1,2,3]})
+  output=self.root/'snapshot';output.mkdir()
+  write(output/'validation.json',{'races':30_000_000,'wins':30_000_000,'runnerExposures':270_000_000,'skillAnalysis':{'complete':True}})
+  write(output/'archive.json',{'snapshotId':'cm23-2026-12-06'})
+  (output/'snapshot-inputs.private.sqlite').write_bytes(b'lobby-inputs')
+  state={'date':'2026-12-06','campaign':'cm23','nonce':'unique','screenFolder':'screen','fullBudget':30_000_000,'jobs':{}}
+  selection_checkpoint(self.root,state,create=True)
+  state['jobs']={'full':record}
+  publication_checkpoint(self.root,state,create=True)
+  (self.root/'publication-checkpoint.json').unlink()
+  bad_validation=read(output/'validation.json');bad_validation['runnerExposures']=90_000_000;write(output/'validation.json',bad_validation)
+  with self.assertRaises(AssertionError):publication_checkpoint(self.root,state,create=True)
+  (self.root/'selection-checkpoint.json').unlink()
+  state['fullBudget']=25_000_000
+  with self.assertRaises(AssertionError):selection_checkpoint(self.root,state,create=True)
+
 if __name__=='__main__':unittest.main()

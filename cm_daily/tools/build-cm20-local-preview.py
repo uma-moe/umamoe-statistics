@@ -23,7 +23,12 @@ OUT = Path(os.environ.get('CM20_OUTPUT_ROOT','tmp/cm20-local-preview'))
 manifest = json.loads((ROOT/'manifest.json').read_text())
 status = json.loads((ROOT/'remote-status.json').read_text())
 assert status['state'] == 'done' and status['races_completed'] == manifest['races']
-assert manifest['races'] == 10_000_000 or os.environ.get('CM20_ALLOW_SMALL_TEST') == '1'
+configured_budget = (os.environ.get('CM_FULL_BUDGET') or os.environ.get('CM20_FULL_BUDGET') or '').strip()
+if configured_budget:
+    expected_races = int(configured_budget)
+    assert expected_races > 0 and manifest['races'] == expected_races
+elif os.environ.get('CM20_ALLOW_SMALL_TEST') != '1':
+    assert isinstance(manifest['races'], int) and manifest['races'] >= 1_000_000
 if (ROOT/'submission.json').exists():
     assert status['input_sha256'] == json.loads((ROOT/'submission.json').read_text())['sha256']
 sid = os.environ.get('CM20_SNAPSHOT_ID','cm20-local-' + status['result_sha256'][:12])
@@ -155,7 +160,7 @@ if not B: B = db.execute('SELECT COALESCE(MAX(block_id),-1)+1 FROM matchups').fe
 player_count = manifest['players']
 counts = np.zeros((B,team_count),dtype=np.uint16)
 member_wins = np.zeros((B,team_count,3),dtype=np.uint16)
-cross_wb=np.zeros((6,6,B,10),dtype=np.int64);cross_nb=np.zeros((6,6,B,10),dtype=np.int64);cross_rc=np.zeros((6,6,10),dtype=np.int64)
+cross_wb=np.zeros((6,6,B,10),dtype=np.int32);cross_nb=np.zeros((6,6,B,10),dtype=np.int32);cross_rc=np.zeros((6,6,10),dtype=np.int64)
 room_counts=np.zeros(1_000_000,dtype=np.int64);field_sum=np.zeros(6,dtype=np.int64);no_front=0
 cursor = db.execute('SELECT id,team0,team1,team2,block_id,finishing_order FROM matchups ORDER BY id')
 processed = 0
@@ -177,12 +182,14 @@ while chunk := cursor.fetchmany(100_000):
     winning_style=team_styles[winner,order[:,0]%3]
     encoded=(field.astype(np.int32)*np.array([1,10,100,1000,10000,100000],dtype=np.int32)).sum(axis=1)
     room_counts+=np.bincount(encoded,minlength=1_000_000);field_sum+=field.sum(axis=0);no_front+=int(np.sum((field[:,0]==0)&(field[:,4]==0)))
+    b_min = int(block.min()); b_max = int(block.max()); b_span = b_max - b_min + 1
+    local_block = (block - b_min).astype(np.int64)
     for subject in range(6):
         subject_entries=field[:,subject]; subject_wins=(winning_style==subject+1); present=subject_entries>0
         for other in range(6):
-            joint=block.astype(np.int64)*10+field[:,other]
-            cross_wb[subject,other]+=np.bincount(joint,weights=subject_wins,minlength=B*10).reshape(B,10).astype(np.int64)
-            cross_nb[subject,other]+=np.bincount(joint,weights=subject_entries,minlength=B*10).reshape(B,10).astype(np.int64)
+            joint=local_block*10+field[:,other]
+            cross_wb[subject,other,b_min:b_max+1]+=np.bincount(joint,weights=subject_wins,minlength=b_span*10).reshape(b_span,10).astype(np.int32)
+            cross_nb[subject,other,b_min:b_max+1]+=np.bincount(joint,weights=subject_entries,minlength=b_span*10).reshape(b_span,10).astype(np.int32)
             cross_rc[subject,other]+=np.bincount(field[:,other],weights=present,minlength=10).astype(np.int64)
     processed += len(chunk)
     if processed%1_000_000==0: print(f'Aggregated {processed:,} races',flush=True)
@@ -198,9 +205,9 @@ for ti,row in enumerate(rows):
 owner_n = np.bincount(owner_ids,weights=n)
 quotient,remainder = divmod(R*3,player_count)
 assert np.all((owner_n==quotient)|(owner_n==quotient+1)) and (owner_n==quotient+1).sum()==remainder
-team_wins = member_wins.sum(axis=2,dtype=np.int64)
+team_wins = member_wins.sum(axis=2,dtype=np.uint16)
 def interval(wb,nb):
-    wins = int(wb.sum()); total = int(nb.sum())
+    wins = int(wb.sum(dtype=np.int64)); total = int(nb.sum(dtype=np.int64))
     if not total: return [0,1]
     rate = wins/total; z = 1.95996398454; z2=z*z
     center=(rate+z2/(2*total))/(1+z2/total)
@@ -210,7 +217,7 @@ def interval(wb,nb):
     return [max(0,min(center-radius,rate-z*cluster_se)),min(1,max(center+radius,rate+z*cluster_se))]
 def row(ix,mask=None):
     ix=np.asarray(ix,dtype=int)
-    wb=team_wins[:,ix].sum(axis=1); nb=counts[:,ix].sum(axis=1,dtype=np.int64)
+    wb=team_wins[:,ix].sum(axis=1,dtype=np.int64); nb=counts[:,ix].sum(axis=1,dtype=np.int64)
     wn=int(wb.sum()); nn=int(nb.sum()); owners=len(set(owner_ids[ix].tolist()))
     result={'owners':owners,'teamExposures':nn,'teamWins':wn,'team':wn/nn if nn else 0,'teamAdjusted':wn/nn if nn else 0,'teamCI':interval(wb,nb),'teamPop':nn/(R*3)}
     if mask is not None:
@@ -245,7 +252,7 @@ for subject in range(1,7):
         wb=cross_wb[subject-1,other-1];nb=cross_nb[subject-1,other-1];rc=cross_rc[subject-1,other-1]
         buckets=[]
         for x in range(10):
-            entries=int(nb[:,x].sum()); wins=int(wb[:,x].sum()); races=int(rc[x])
+            entries=int(nb[:,x].sum(dtype=np.int64)); wins=int(wb[:,x].sum(dtype=np.int64)); races=int(rc[x])
             if entries: buckets.append({'x':x,'rate':wins/entries,'wins':wins,'entries':entries,'races':races,'ci':interval(wb[:,x],nb[:,x]),'supported':races>=.01*R})
         cross[str(subject)][str(other)]=buckets
     saturation[str(subject)]=cross[str(subject)][str(subject)]
@@ -263,8 +270,13 @@ meta={'populationRaces':R,'populationOwners':player_count,'appearancesPerOwner':
     'minimumEvaluationPerTeam':int(n.min()),'screeningRaces':manifest.get('screeningRaces',int(os.environ.get('SIMDATA_SCREENING_RACES','1000000'))),'evaluationRaces':0,'baseEvaluationRaces':0,
     'performerObservations':R*3,'competitiveMixtureRaces':R,'competitiveMixtureTeamObservations':R*3,
     'analysisCorpus':'owner-weighted-competitive-mixture','sharedAnalysisCorpus':True}
+def format_race_count(races):
+    if races >= 1_000_000 and races % 100_000 == 0:
+        millions = races / 1_000_000
+        return f'{int(millions) if millions.is_integer() else f"{millions:.1f}"} million races'
+    return f'{races:,} races'
 snapshot={'schemaVersion':1,'snapshotId':sid,'cmId':os.environ.get('SIMDATA_CM_ID','cm20'),'raceInstanceId':manifest['setup']['race_instance_id'],'startTimeType':manifest['setup']['start_time_type'],
-    'label':os.environ.get('CM20_SNAPSHOT_LABEL','CM20 · Local preview · 10 million races'),'sourceSha256':status['result_sha256'],
+    'label':os.environ.get('CM20_SNAPSHOT_LABEL',f'CM20 · Local preview · {format_race_count(R)}'),'sourceSha256':status['result_sha256'],
     'engineSha256':'','engineIdentitySha256':hashlib.sha256((status['binary']+'\n'+status['resources']).encode()).hexdigest(),
     'engineProvenance':{'binary':status['binary'],'resources':status['resources']},'meta':meta}
 summary={'meta':meta,'cards':cards,'styles':style_rows,'pairs':pairs,'archetypes':arc_rows,'saturation':saturation,

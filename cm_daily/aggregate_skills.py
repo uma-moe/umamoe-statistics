@@ -566,10 +566,11 @@ def main() -> None:
         )
     )
     destination.mkdir(parents=True, exist_ok=True)
+    race_tag = f"{result_manifest['races'] // 1_000_000}m" if result_manifest["races"] >= 1_000_000 and result_manifest["races"] % 1_000_000 == 0 else str(result_manifest["races"])
     snapshot = (
         os.environ.get(
             "BACKFILL_SNAPSHOT_ID",
-            f"{cm_id}-{root.name.rsplit('-', 1)[-1]}-grouped-" + ("100k" if limit else "10m"),
+            f"{cm_id}-{root.name.rsplit('-', 1)[-1]}-grouped-" + ("100k" if limit else race_tag),
         )
         if grouped
         else f"{cm_id}-private"
@@ -762,7 +763,15 @@ def main() -> None:
                 grouped,
             )
 
-    expected_races = result_manifest["races"] if os.environ.get("CM20_ALLOW_SMALL_TEST") == "1" else 10000000
+    configured_budget = (os.environ.get("CM_FULL_BUDGET") or os.environ.get("CM20_FULL_BUDGET") or "").strip()
+    if configured_budget:
+        expected_races = int(configured_budget)
+        assert expected_races > 0 and result_manifest["races"] == expected_races
+    elif os.environ.get("CM20_ALLOW_SMALL_TEST") == "1":
+        expected_races = result_manifest["races"]
+    else:
+        expected_races = result_manifest["races"]
+        assert isinstance(expected_races, int) and expected_races >= 1_000_000
     assert races == (limit or expected_races)
     if not limit and (result_root / "skill-validation.json").exists():
         assert decoded_activations == p.read(result_root / "skill-validation.json")["activations"]

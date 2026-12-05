@@ -61,6 +61,11 @@ def retire_verified_transport(folder,record,retain_input=False):
   targets.extend([folder/name,folder/name.removesuffix('.gz')])
  return retire_paths(folder,targets,'verified result retained; transport/input copies redundant')
 
+def _expected_full_races(state,fallback=None):
+ races=state.get('fullBudget') or state.get('jobs',{}).get('full',{}).get('races') or fallback
+ assert isinstance(races,int) and not isinstance(races,bool) and races>0,f'Invalid full race budget: {races!r}'
+ return races
+
 def publication_checkpoint(root,state,create=False):
  """Pin all publication inputs; raw screening results are no longer dependencies."""
  root=pathlib.Path(root);path=root/'publication-checkpoint.json'
@@ -72,10 +77,12 @@ def publication_checkpoint(root,state,create=False):
   return value
  if not create:return None
  output=root/'snapshot';validation=read(output/'validation.json');archive=read(output/'archive.json')
- assert validation['races']==validation['wins']==10_000_000 and validation['runnerExposures']==90_000_000
- assert validation['skillAnalysis']['complete'] and archive['snapshotId']==f"{state['campaign']}-{state['date']}"
  status=read(root/'full'/'remote-status.json');record=state['jobs']['full']
- assert status['state']=='done' and status['input_sha256']==record['sha256'] and status['races_completed']==10_000_000
+ expected_races=_expected_full_races(state,record.get('races'))
+ assert record['races']==expected_races
+ assert validation['races']==validation['wins']==expected_races and validation['runnerExposures']==expected_races*9
+ assert validation['skillAnalysis']['complete'] and archive['snapshotId']==f"{state['campaign']}-{state['date']}"
+ assert status['state']=='done' and status['input_sha256']==record['sha256'] and status['races_completed']==expected_races
  screen=root/state['screenFolder']
  assert screen.resolve().parent==root.resolve()
  files=[root/'full'/'result.sqlite',root/'full'/'manifest.json',root/'full'/'remote-status.json',screen/'remote-status.json']
@@ -116,9 +123,10 @@ def selection_checkpoint(root,state,create=False):
   return value
  if not create:return None
  full=root/'full';manifest=read(full/'manifest.json')
- assert manifest['races']==10_000_000
+ expected_races=_expected_full_races(state,manifest.get('races'))
+ assert manifest['races']==expected_races
  verified=read(full/'schedule-verification.json')
- assert verified['races']==10_000_000 and verified['allGeneratedTriplesDistinctPlayers']
+ assert verified['races']==expected_races and verified['allGeneratedTriplesDistinctPlayers']
  assert verified['playerQuotasVerified'] and verified['withinPlayerIdeaQuotasVerified']
  assert verified['foreignKeysValid'] and verified['sqliteIntegrity']=='ok'
  screen=checked_path(root,root/state['screenFolder'])

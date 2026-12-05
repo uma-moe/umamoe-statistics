@@ -9,7 +9,16 @@ import { isDebufferRunner, loadSkills, resourceBundleSha256 } from '../resources
 
 const screeningRoot = resolve(process.env.CM20_SCREEN_ROOT ?? 'tmp/cm20-prescreen-20260916');
 const output = resolve(process.argv[2] ?? 'tmp/cm20-publication-10m-20260916');
-const budget = Number(process.env.CM20_FULL_BUDGET ?? 10_000_000);
+const rawBudget = (process.env.CM_FULL_BUDGET || process.env.CM20_FULL_BUDGET || '30000000').trim();
+const budget = Number(rawBudget);
+assert.ok(Number.isInteger(budget) && budget > 0, `Invalid CM_FULL_BUDGET/CM20_FULL_BUDGET: ${rawBudget}`);
+function formatRacePhrase(races) {
+    if (races >= 1_000_000 && races % 100_000 === 0) {
+        const millions = races / 1_000_000;
+        return `${Number.isInteger(millions) ? millions : millions.toFixed(1)} million`;
+    }
+    return races.toLocaleString('en-US');
+}
 const basename=process.env.CM20_JOB_BASENAME ?? '-cm20-publication-10m-20260916-001';
 assert.match(basename,/^-[a-z0-9-]+$/);
 const screeningManifest = JSON.parse(readFileSync(join(screeningRoot,'manifest.json')));
@@ -475,7 +484,7 @@ function writeBalancedBlock(slotEntries,block) {
             archetypeCompletedAppearances[id]++;
         }
         insertRace.run(raceId++,...trio.map(t=>t.id),(random()*4294967296)|0,courseId,setupJson,gates,block);
-        if(raceId%1000000===0){db.exec('COMMIT; BEGIN');console.log(`Prepared ${raceId.toLocaleString()} / 10,000,000 publication races`);}
+        if(raceId%1000000===0){db.exec('COMMIT; BEGIN');console.log(`Prepared ${raceId.toLocaleString()} / ${budget.toLocaleString()} publication races`);}
     }
 }
 for(let block=0;block<fullBlocks;block++){
@@ -561,7 +570,7 @@ const manifest={schemaVersion:1,stage:'publication',races:budget,players:populat
         classifier:'existing SimData debuffer rules; frozen low-score threshold 20444',skillDataSha256,
         mixture:'equal total player weight, equal retained idea weights; all publication outcomes fresh'},
     publication:{sharedAnalysisCorpus:true,analysisCorpus:'owner-weighted-competitive-mixture',
-        notes:process.env.CM20_FULL_RUN_FIRST==='1'?'Screening estimates matchmaking strength only. Every eligible team receives full-run evaluation. All 10 million publication races count for all three participating teams.':'Screening outcomes are selection-only. All 10 million publication races count for all three participating teams.'}};
+        notes:process.env.CM20_FULL_RUN_FIRST==='1'?`Screening estimates matchmaking strength only. Every eligible team receives full-run evaluation. All ${formatRacePhrase(budget)} publication races count for all three participating teams.`:`Screening outcomes are selection-only. All ${formatRacePhrase(budget)} publication races count for all three participating teams.`}};
 db.prepare('INSERT INTO study_metadata VALUES(?,?)').run('manifest',JSON.stringify(manifest));
 db.exec('COMMIT');
 assert.equal(db.prepare('SELECT COUNT(*) AS n FROM matchups').get().n,budget);

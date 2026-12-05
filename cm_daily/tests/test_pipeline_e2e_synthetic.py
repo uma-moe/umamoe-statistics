@@ -221,10 +221,10 @@ class SyntheticPipelineE2ETests(unittest.TestCase):
                 "CM_STATE_ROOT": str(state_root),
                 "CM_RESOURCES_DIR": bundle_dir,
                 "CM_RESOURCE_BUNDLE_SHA256": bundle_sha,
-                "CM20_ALLOW_SMALL_TEST": "1",
                 "CM20_PRIORS": "",
                 "CM20_FORCE_SCREEN": "1",
                 "CM20_SCREEN_BUDGET": "30",
+                "CM_FULL_BUDGET": "30",
                 "CM20_FULL_BUDGET": "30",
                 "CM20_FULL_RUN_FIRST": "1",
                 "CM20_GENERATOR_SEED": "12345",
@@ -293,6 +293,22 @@ class SyntheticPipelineE2ETests(unittest.TestCase):
             validation = json.loads((output_dir / "validation.json").read_text(encoding="utf-8"))
             self.assertEqual(validation["races"], 30)
             self.assertEqual(validation["teams"], 3)
+            self.assertEqual(validation["wins"], 30)
+            self.assertEqual(validation["teamExposures"], 90)
+            self.assertEqual(validation["runnerExposures"], 270)
+
+            full_manifest = json.loads((full_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertIn("All 30 publication races", full_manifest["publication"]["notes"])
+
+            summary = json.loads((output_dir / "data" / sid / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(sum(s["individualWins"] for s in summary["styles"]), 30)
+            self.assertEqual(sum(s["runnerExposures"] for s in summary["styles"]), 270)
+            style_by_id = {s["style"]: s for s in summary["styles"]}
+            for subject_key, subject_buckets in summary["fieldSaturation"].items():
+                expected_style = style_by_id[int(subject_key)]
+                for other_buckets in subject_buckets.values():
+                    self.assertEqual(sum(b["entries"] for b in other_buckets), expected_style["runnerExposures"])
+                    self.assertEqual(sum(b["wins"] for b in other_buckets), expected_style["individualWins"])
 
             manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
             snap = manifest["snapshots"][0]

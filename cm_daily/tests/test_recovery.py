@@ -235,6 +235,66 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(len(recorded_cmds), 1)
                 self.assertEqual(recorded_cmds[0][2], expected_script)
 
+    def test_full_budget_configuration_and_label_formatting(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(pipeline.configured_full_budget(), 30_000_000)
+        with patch.dict(os.environ, {"CM20_FULL_BUDGET": "25000000"}, clear=True):
+            self.assertEqual(pipeline.configured_full_budget(), 25_000_000)
+        with patch.dict(os.environ, {"CM_FULL_BUDGET": "30000000", "CM20_FULL_BUDGET": "10000000"}, clear=True):
+            self.assertEqual(pipeline.configured_full_budget(), 30_000_000)
+        with patch.dict(os.environ, {"CM_FULL_BUDGET": "0"}, clear=True):
+            with self.assertRaises(AssertionError):
+                pipeline.configured_full_budget()
+        self.assertEqual(pipeline.format_race_count(30_000_000), "30 million races")
+        self.assertEqual(pipeline.format_race_count(25_000_000), "25 million races")
+        self.assertEqual(pipeline.format_race_count(1_500_000), "1.5 million races")
+        self.assertEqual(pipeline.format_race_count(30), "30 races")
+
+    def test_build_skill_assets_propagates_and_enforces_state_full_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "run"
+            full = root / "full"
+            output = root / "snapshot"
+            sid = "cm23-2026-12-06"
+            details = output / "data" / sid / "skills" / "details"
+            (root / "provenance" / "tools").mkdir(parents=True)
+            details.mkdir(parents=True)
+            (output / "skills.private").mkdir(parents=True)
+            (output / "manifest.json").write_text(
+                json.dumps({"snapshots": [{"snapshotId": sid, "skillAnalysis": {"schemaVersion": 2}}]}),
+                encoding="utf-8",
+            )
+            (output / "validation.json").write_text(
+                json.dumps({"races": 30_000_000, "teams": 2709}),
+                encoding="utf-8",
+            )
+            (output / "data" / sid / "skills" / "overview.json.gz").write_bytes(b"ok")
+            (details / "20013.json.gz").write_bytes(b"ok")
+            ready_path = output / "skills.private" / "ready.private.json"
+            ready_bytes = json.dumps({"races": 30_000_000, "teams": 2709, "skills": 1, "activations": 42}).encode("utf-8")
+
+            captured_envs = []
+
+            def fake_run(cmd, *, cwd=None, env=None):
+                captured_envs.append(env)
+                ready_path.write_bytes(ready_bytes)
+
+            db = MagicMock()
+            db.__enter__ = MagicMock(return_value=db)
+            db.__exit__ = MagicMock(return_value=False)
+            state = {"date": "2026-12-06", "phase": "preview", "fullBudget": 30_000_000}
+            with patch.object(pipeline, "_run_subprocess", side_effect=fake_run):
+                pipeline.build_skill_assets(db, root, full, output, state)
+
+            self.assertEqual(len(captured_envs), 1)
+            self.assertEqual(captured_envs[0]["CM_FULL_BUDGET"], "30000000")
+            self.assertEqual(captured_envs[0]["CM20_FULL_BUDGET"], "30000000")
+
+            # Mismatch between frozen fullBudget and validation/ready race counts must fail.
+            state["fullBudget"] = 25_000_000
+            with self.assertRaises(AssertionError):
+                pipeline.build_skill_assets(db, root, full, output, state)
+
 
 if __name__ == "__main__":
     unittest.main()

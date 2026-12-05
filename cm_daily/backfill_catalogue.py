@@ -936,12 +936,14 @@ def process_export(
     db,
     jsonl_gz_path: pathlib.Path,
     *,
-    budget: int = 10_000_000,
+    budget: int | None = None,
     overwrite: bool = False,
     skip_r2: bool = False,
     r2_client=None,
     simulate_fn=None,
 ) -> dict:
+    budget = p.configured_full_budget() if budget is None else int(budget)
+    assert budget > 0, f"Invalid backfill race budget: {budget!r}"
     header = read_snapshot_header(jsonl_gz_path)
     cfg = extract_snapshot_config(header)
     sid = cfg["snapshotId"]
@@ -1000,6 +1002,7 @@ def process_export(
         "CM_DAILY_CAMPAIGN": cm_id,
         "CM_RESOURCES_DIR": state["resourceDir"],
         "CM_RESOURCE_BUNDLE_SHA256": state["resourceSha256"],
+        "CM_FULL_BUDGET": str(budget),
         "CM20_FULL_BUDGET": str(budget),
         "CM20_JOB_BASENAME": remote_job_name(sid, state["nonce"]).removesuffix(".sqlite.gz"),
         "SIMDATA_CM_ID": cm_id,
@@ -1014,8 +1017,6 @@ def process_export(
         "CM20_SNAPSHOT_LABEL": stage_meta["label"],
         "PYTHONPATH": f"{PKG_ROOT}{os.pathsep}{PKG_ROOT / 'skill_decoder'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
     }
-    if budget != 10_000_000:
-        base_env["CM20_ALLOW_SMALL_TEST"] = "1"
 
     full_dir = run_root / "full"
     if not (full_dir / "manifest.json").exists():
@@ -1172,10 +1173,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             / "backfill"
         )
     )
-    parser = argparse.ArgumentParser(description="Backfill CM16-22 snapshots via 10M-race re-simulation")
+    parser = argparse.ArgumentParser(description="Backfill CM16-22 snapshots via full-field re-simulation")
     parser.add_argument("--input-dir", default=default_dir, help="Directory containing CM16-22 *-teams-and-builds.jsonl.gz files")
     parser.add_argument("--snapshots", default=os.environ.get("CM_BACKFILL_SNAPSHOTS", ""), help="Optional comma-separated snapshot IDs")
-    parser.add_argument("--budget", type=int, default=int(os.environ.get("CM20_FULL_BUDGET", "10000000")))
+    parser.add_argument("--budget", type=int, default=p.configured_full_budget())
     parser.add_argument("--overwrite", action="store_true", default=os.environ.get("CM_BACKFILL_OVERWRITE") == "1")
     return parser.parse_args(argv)
 
