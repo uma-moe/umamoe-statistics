@@ -399,6 +399,42 @@ class BackfillCatalogueTests(unittest.TestCase):
                 body = gzip.decompress(obj["body"]) if obj["extra"].get("ContentEncoding") == "gzip" else obj["body"]
                 self.assertNotIn(b"99900000000", body, f"Leaked viewer_id in R2 object {key}")
 
+            # When published to Postgres + R2, local snapshot/data/ is cleaned up while receipts stay.
+            fake_db = mock.MagicMock()
+            fake_cur = mock.MagicMock()
+            fake_cur.fetchone.return_value = None
+            fake_db.cursor.return_value.__enter__.return_value = fake_cur
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "CM_STATE_ROOT": str(state_root),
+                    "CM_RESOURCES_DIR": bundle_dir,
+                    "CM_RESOURCE_BUNDLE_SHA256": bundle_sha,
+                    "R2_DATA_BUCKET": "umamoe-data",
+                    "R2_CM_PREFIX": "cm",
+                },
+            ), mock.patch.object(
+                bc,
+                "fetch_and_freeze",
+                return_value={"version": "2026.12.01-synth", "bundleDir": bundle_dir, "bundleSha256": bundle_sha},
+            ), mock.patch.object(
+                bc,
+                "_publish_backfill_to_postgres",
+                return_value={"snapshotId": sid, "activeTeams": 3},
+            ):
+                published_state = bc.process_export(
+                    fake_db,
+                    export_path,
+                    budget=30,
+                    overwrite=True,
+                    r2_client=fake_r2,
+                    simulate_fn=lambda full_dir: _simulate_worker_result(full_dir, with_skills=True),
+                )
+            self.assertTrue(published_state["published"])
+            self.assertFalse((run_root / "snapshot" / "data").exists())
+            self.assertTrue((run_root / "snapshot" / "archive.json").is_file())
+            self.assertTrue((run_root / "state.private.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

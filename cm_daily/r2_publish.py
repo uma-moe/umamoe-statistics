@@ -23,8 +23,50 @@ PUBLIC_EXACT_FILES = frozenset(
 PUBLIC_PATTERN = re.compile(
     r"^(characters/[0-9]+-[0-9]+\.json|teams/[0-9]+\.json\.gz|skills/details/[0-9]+\.json\.gz)$"
 )
+CM_ID_FROM_SID_PATTERN = re.compile(r"^(cm\d+(?:-post)?)-")
 IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
 MANIFEST_CACHE_CONTROL = "public, max-age=300"
+
+
+def _snapshot_cm_id(entry: dict) -> str:
+    cm_id = str(entry.get("cmId") or "").strip()
+    if cm_id:
+        return cm_id
+    sid = str(entry.get("snapshotId") or "").strip()
+    match = CM_ID_FROM_SID_PATTERN.match(sid)
+    return match.group(1) if match else ""
+
+
+def _validate_snapshot_id_segment(snapshot_id: str) -> str:
+    sid = str(snapshot_id or "").strip()
+    if not sid or "/" in sid or "\\" in sid or ".." in sid:
+        raise ValueError(f"Unsafe snapshotId for R2 prefix: {snapshot_id!r}")
+    return sid
+
+
+def _delete_r2_prefix(client, bucket: str, prefix: str) -> int:
+    """Delete all objects strictly under a trailing-slash snapshot prefix in R2."""
+    if not prefix or not prefix.endswith("/") or ".." in prefix:
+        raise ValueError(f"Refusing to delete unsafe R2 prefix: {prefix!r}")
+    deleted = 0
+    token = None
+    while True:
+        kwargs = {"Bucket": bucket, "Prefix": prefix}
+        if token:
+            kwargs["ContinuationToken"] = token
+        resp = client.list_objects_v2(**kwargs)
+        keys = [obj["Key"] for obj in resp.get("Contents", []) if obj.get("Key", "").startswith(prefix)]
+        for start in range(0, len(keys), 1000):
+            batch = keys[start : start + 1000]
+            client.delete_objects(
+                Bucket=bucket,
+                Delete={"Objects": [{"Key": key} for key in batch], "Quiet": True},
+            )
+            deleted += len(batch)
+        if not resp.get("IsTruncated"):
+            break
+        token = resp.get("NextContinuationToken")
+    return deleted
 
 
 def _sha256_file(path: pathlib.Path) -> str:
@@ -131,11 +173,13 @@ def publish_usage_and_activate_manifest(
     client=None,
     bucket: str | None = None,
     prefix: str | None = None,
+    delete_superseded: bool = True,
 ) -> dict:
-    """Upload uma-usage.json (if present) and atomically update cm/manifest.json LAST."""
+    """Upload uma-usage.json (if present), atomically replace same-CM entries in cm/manifest.json,
+    and delete superseded same-CM prefixes from R2 after the manifest update commits."""
     bucket_name = bucket or os.environ.get("R2_DATA_BUCKET") or os.environ.get("R2_BUCKET") or "umamoe-data"
     cm_prefix = (prefix if prefix is not None else os.environ.get("R2_CM_PREFIX", "cm")).strip("/")
-    sid = snapshot_meta["snapshotId"]
+    sid = _validate_snapshot_id_segment(snapshot_meta["snapshotId"])
     s3 = client or make_r2_client()
     base_key = f"{cm_prefix}/{sid}" if cm_prefix else sid
 
@@ -165,7 +209,20 @@ def publish_usage_and_activate_manifest(
         "basePath": f"/{base_key}",
         "publishedAt": published_at or dt.datetime.now(dt.UTC).isoformat(),
     }
-    snapshots = [s for s in manifest.get("snapshots", []) if s.get("snapshotId") != sid]
+    entry_cm_id = _snapshot_cm_id(entry)
+
+    snapshots = []
+    superseded_sids: list[str] = []
+    for existing in manifest.get("snapshots", []):
+        existing_sid = str(existing.get("snapshotId") or "").strip()
+        if existing_sid == sid:
+            continue
+        if entry_cm_id and _snapshot_cm_id(existing) == entry_cm_id:
+            if existing_sid:
+                superseded_sids.append(existing_sid)
+            continue
+        snapshots.append(existing)
+
     snapshots.insert(0, entry)
     snapshots.sort(
         key=lambda s: (s.get("publishedAt") or "", s.get("snapshotId") or ""),
@@ -182,4 +239,114 @@ def publish_usage_and_activate_manifest(
         ContentType="application/json",
         CacheControl=MANIFEST_CACHE_CONTROL,
     )
+
+    if delete_superseded:
+        for old_sid in superseded_sids:
+            try:
+                safe_old = _validate_snapshot_id_segment(old_sid)
+                if safe_old == sid:
+                    continue
+                old_prefix = f"{cm_prefix}/{safe_old}/" if cm_prefix else f"{safe_old}/"
+                deleted = _delete_r2_prefix(s3, bucket_name, old_prefix)
+                print(
+                    json.dumps(
+                        {
+                            "phase": "r2-superseded-cleaned",
+                            "replacedBy": sid,
+                            "supersededSnapshotId": safe_old,
+                            "deletedObjects": deleted,
+                        }
+                    ),
+                    flush=True,
+                )
+            except Exception as exc:
+                # Never roll back an already-published snapshot if post-activation R2 cleanup fails.
+                print(
+                    json.dumps(
+                        {
+                            "phase": "r2-superseded-cleanup-warning",
+                            "replacedBy": sid,
+                            "supersededSnapshotId": old_sid,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    ),
+                    flush=True,
+                )
+
     return manifest
+
+
+def prune_superseded_snapshots(
+    *,
+    apply: bool = False,
+    client=None,
+    bucket: str | None = None,
+    prefix: str | None = None,
+) -> dict:
+    """Keep only the newest snapshot per cmId in R2 manifest.json and delete superseded prefixes."""
+    bucket_name = bucket or os.environ.get("R2_DATA_BUCKET") or os.environ.get("R2_BUCKET") or "umamoe-data"
+    cm_prefix = (prefix if prefix is not None else os.environ.get("R2_CM_PREFIX", "cm")).strip("/")
+    manifest_key = f"{cm_prefix}/manifest.json" if cm_prefix else "manifest.json"
+    s3 = client or make_r2_client()
+
+    resp = s3.get_object(Bucket=bucket_name, Key=manifest_key)
+    manifest = json.loads(resp["Body"].read().decode("utf-8"))
+    ordered = sorted(
+        manifest.get("snapshots", []),
+        key=lambda s: (s.get("publishedAt") or "", s.get("snapshotId") or ""),
+        reverse=True,
+    )
+
+    kept: list[dict] = []
+    seen_cm_ids: set[str] = set()
+    superseded_sids: list[str] = []
+    for item in ordered:
+        cm_id = _snapshot_cm_id(item)
+        item_sid = str(item.get("snapshotId") or "").strip()
+        if cm_id and cm_id in seen_cm_ids:
+            if item_sid:
+                superseded_sids.append(item_sid)
+            continue
+        if cm_id:
+            seen_cm_ids.add(cm_id)
+        kept.append(item)
+
+    deleted_counts: dict[str, int] = {}
+    if apply and superseded_sids:
+        manifest["schemaVersion"] = 1
+        manifest["snapshots"] = kept
+        manifest["updatedAt"] = dt.datetime.now(dt.UTC).isoformat()
+        s3.put_object(
+            Bucket=bucket_name,
+            Key=manifest_key,
+            Body=json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+            ContentType="application/json",
+            CacheControl=MANIFEST_CACHE_CONTROL,
+        )
+        kept_sids = {str(item.get("snapshotId") or "").strip() for item in kept}
+        for old_sid in superseded_sids:
+            safe_old = _validate_snapshot_id_segment(old_sid)
+            if safe_old in kept_sids:
+                continue
+            old_prefix = f"{cm_prefix}/{safe_old}/" if cm_prefix else f"{safe_old}/"
+            deleted_counts[safe_old] = _delete_r2_prefix(s3, bucket_name, old_prefix)
+
+    return {
+        "apply": apply,
+        "kept": [item.get("snapshotId") for item in kept],
+        "superseded": superseded_sids,
+        "deletedObjects": deleted_counts,
+    }
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Manage public CM snapshot assets in R2")
+    parser.add_argument("--prune-superseded", action="store_true", help="Prune older snapshots sharing a cmId")
+    parser.add_argument("--apply", action="store_true", help="Apply deletions (default is dry-run)")
+    args = parser.parse_args()
+    if args.prune_superseded:
+        print(json.dumps(prune_superseded_snapshots(apply=args.apply)), flush=True)
+    else:
+        parser.error("Specify --prune-superseded")

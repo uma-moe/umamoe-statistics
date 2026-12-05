@@ -101,7 +101,9 @@ case "$MODE" in
         last_freeze_date=""
         while [ "$STOPPED" -eq 0 ]; do
             utc_date="$(date -u +%Y-%m-%d)"
-            utc_hour="$(expr "$(date -u +%H)" + 0)"
+            utc_hour="$(date -u +%H)"
+            utc_hour="${utc_hour#0}"
+            utc_hour="${utc_hour:-0}"
             if [ "$utc_hour" -ge "$FREEZE_UTC_HOUR" ] && [ "$last_freeze_date" != "$utc_date" ]; then
                 if run_freeze; then
                     last_freeze_date="$utc_date"

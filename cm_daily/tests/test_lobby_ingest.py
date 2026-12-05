@@ -1,4 +1,5 @@
 import contextlib
+import datetime as dt
 import json
 import pathlib
 import sqlite3
@@ -233,6 +234,207 @@ class LobbyIngestTests(unittest.TestCase):
             self.assertEqual(summary["inserted"], 1)
             exec_vals.assert_called_once()
             self.assertIn("cm_analytics.cm_team_captures", exec_vals.call_args[0][1])
+
+    def test_legacy_sqlite_skips_open_league_min_rank_and_chara_ban_rooms(self):
+        cfg = campaigns.CAMPAIGNS["cm23"]
+        ts = 1794121200
+        base_room = {
+            "race_instance_id": cfg["event_id"],
+            "season": cfg["season"],
+            "weather": cfg["weather"],
+            "ground_condition": cfg["ground"],
+            "entry_num": 9,
+            "trained_chara_restriction": 0,
+            "restriction_type": 0,
+            "restrict_chara_info_array": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = pathlib.Path(tmp) / "lobby.sqlite"
+            _create_roombot_db(db_path, "cm23")
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                restricted_rooms = [
+                    (201, {**base_room, "room_id": 201, "restriction_type": 2, "trained_chara_restriction": 14}),
+                    (202, {**base_room, "room_id": 202, "restriction_type": 1, "trained_chara_restriction": 15}),
+                    (203, {**base_room, "room_id": 203, "restrict_chara_info_array": [{"chara_id": 1001}]}),
+                ]
+                for room_id, info in restricted_rooms:
+                    conn.execute(
+                        "INSERT INTO rooms VALUES (?,?,?,?,?,9,9,'','',?,?,1,?)",
+                        (room_id, cfg["event_id"], cfg["season"], cfg["weather"], cfg["ground"], ts, ts, json.dumps(info)),
+                    )
+                    conn.execute(
+                        "INSERT INTO room_users VALUES (?,?,?,?,?)",
+                        (room_id, 6000 + room_id, ts, ts, json.dumps({"viewer_id": 6000 + room_id})),
+                    )
+                    for idx, cid in enumerate((100101, 100201, 100301), start=1):
+                        conn.execute(
+                            "INSERT INTO room_entries VALUES (?,?,?,?,1,?,?,?)",
+                            (room_id, 6000 + room_id, idx, cid, ts, ts, json.dumps(_make_trained_chara(6000 + room_id, idx, cid))),
+                        )
+                conn.commit()
+
+            records, skipped = lobby_ingest.extract_captures_from_sqlite(db_path, "cm23", "2026-11-08T08:00:00Z")
+            self.assertEqual(skipped, 0)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0][2], "5001")
+
+    def test_exported_deduplicated_sqlite_stamps_exact_running_styles_and_cutoff(self):
+        cfg = campaigns.CAMPAIGNS["cm23"]
+        ts_before = 1794120000
+        ts_after = 1794130000
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = pathlib.Path(tmp) / "export.sqlite"
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE trained_charas (
+                        viewer_id INTEGER NOT NULL,
+                        trained_chara_id INTEGER NOT NULL,
+                        card_id INTEGER NOT NULL,
+                        trained_chara TEXT NOT NULL,
+                        first_observed_at INTEGER NOT NULL,
+                        last_observed_at INTEGER NOT NULL,
+                        PRIMARY KEY (viewer_id, trained_chara_id)
+                    );
+                    CREATE TABLE teams (
+                        viewer_id INTEGER NOT NULL,
+                        trained_chara_id_1 INTEGER NOT NULL,
+                        trained_chara_id_2 INTEGER NOT NULL,
+                        trained_chara_id_3 INTEGER NOT NULL,
+                        running_style_1 INTEGER NOT NULL,
+                        running_style_2 INTEGER NOT NULL,
+                        running_style_3 INTEGER NOT NULL,
+                        card_id_1 INTEGER NOT NULL,
+                        card_id_2 INTEGER NOT NULL,
+                        card_id_3 INTEGER NOT NULL,
+                        race_instance_id INTEGER NOT NULL,
+                        season INTEGER NOT NULL,
+                        weather INTEGER NOT NULL,
+                        ground_condition INTEGER NOT NULL,
+                        entry_num INTEGER NOT NULL,
+                        user_info TEXT NOT NULL,
+                        first_observed_at INTEGER NOT NULL,
+                        last_observed_at INTEGER NOT NULL,
+                        observation_count INTEGER NOT NULL,
+                        first_room_id INTEGER NOT NULL,
+                        last_room_id INTEGER NOT NULL,
+                        PRIMARY KEY (
+                            viewer_id,
+                            trained_chara_id_1, trained_chara_id_2, trained_chara_id_3,
+                            running_style_1, running_style_2, running_style_3
+                        )
+                    );
+                    """
+                )
+                for tid, cid in ((10, 100101), (20, 100201), (30, 100301)):
+                    conn.execute(
+                        "INSERT INTO trained_charas VALUES (?,?,?,?,?,?)",
+                        (7001, tid, cid, json.dumps(_make_trained_chara(7001, tid, cid)), ts_before, ts_after),
+                    )
+                # Two distinct running_style configs for the same 3 Umas before cutoff, plus one after cutoff.
+                conn.execute(
+                    "INSERT INTO teams VALUES (7001,10,20,30,1,2,3,100101,100201,100301,?,?,?,?,9,'{}',?,?,4,500,510)",
+                    (cfg["event_id"], cfg["season"], cfg["weather"], cfg["ground"], ts_before, ts_after),
+                )
+                conn.execute(
+                    "INSERT INTO teams VALUES (7001,10,20,30,4,2,3,100101,100201,100301,?,?,?,?,9,'{}',?,?,1,501,501)",
+                    (cfg["event_id"], cfg["season"], cfg["weather"], cfg["ground"], ts_before + 60, ts_before + 60),
+                )
+                conn.execute(
+                    "INSERT INTO teams VALUES (7001,10,20,30,3,3,3,100101,100201,100301,?,?,?,?,9,'{}',?,?,1,502,502)",
+                    (cfg["event_id"], cfg["season"], cfg["weather"], cfg["ground"], ts_after, ts_after),
+                )
+                conn.commit()
+
+            records, skipped = lobby_ingest.extract_captures_from_sqlite(db_path, "cm23", "2026-11-08T08:00:00Z")
+            self.assertEqual(skipped, 0)
+            self.assertEqual(len(records), 2)
+            styles_found = [
+                [r["running_style"] for r in rec[5].adapted["room_user_detail"]["trained_chara_array"]]
+                for rec in records
+            ]
+            self.assertEqual(styles_found, [[1, 2, 3], [4, 2, 3]])
+            self.assertEqual(records[0][5].adapted["first_observed_at"], "2026-11-08T06:40:00Z")
+            self.assertEqual(records[0][5].adapted["collected_at"], "2026-11-08T06:40:00Z")
+
+    def test_postgres_lobby_streams_directly_without_duplicating_into_cm_team_captures(self):
+        cfg = campaigns.CAMPAIGNS["cm23"]
+        first_dt = dt.datetime(2026, 11, 8, 6, 40, tzinfo=dt.UTC)
+        pg_row = (
+            8001,
+            [101, 102, 103],
+            [2, 3, 4],
+            cfg["event_id"],
+            cfg["season"],
+            cfg["weather"],
+            cfg["ground"],
+            9,
+            first_dt,
+            999,
+            _make_trained_chara(8001, 101, 100101),
+            _make_trained_chara(8001, 102, 100201),
+            _make_trained_chara(8001, 103, 100301),
+        )
+        # ingest_campaign is a no-op when PostgreSQL roombot_lobby_* tables are active.
+        check_cur = MagicMock()
+        check_cur.fetchone.side_effect = [(True,), (1,)]
+        check_db = MagicMock()
+        check_db.cursor.return_value.__enter__.return_value = check_cur
+
+        with patch.object(lobby_ingest, "execute_values") as exec_vals:
+            summary = lobby_ingest.ingest_campaign(check_db, "cm23", "2026-11-08T08:00:00Z")
+
+        self.assertEqual(summary["source"], "postgres")
+        self.assertTrue(summary["directRead"])
+        self.assertFalse(summary["missing"])
+        self.assertEqual(summary["inserted"], 0)
+        exec_vals.assert_not_called()
+
+        # stream_postgres_captures yields validated capture payloads directly for freeze(),
+        # including Spring season 1/5 equivalence and alternate CM course presets without shadowing.
+        alt_preset_row = (
+            8002,
+            [201, 202, 203],
+            [1, 1, 2],
+            800078,  # alternate preset on the same CM course
+            1,       # Spring (equivalent to CM23 cherry-blossom season 5)
+            cfg["weather"],
+            cfg["ground"],
+            9,
+            first_dt,
+            1000,
+            _make_trained_chara(8002, 201, 100101),
+            _make_trained_chara(8002, 202, 100201),
+            _make_trained_chara(8002, 203, 100301),
+        )
+        stream_cur = MagicMock()
+        stream_cur.__iter__.return_value = iter([pg_row, alt_preset_row])
+        stream_db = MagicMock()
+        stream_db.cursor.return_value.__enter__.return_value = stream_cur
+
+        streamed = list(lobby_ingest.stream_postgres_captures(stream_db, "cm23", "2026-11-08T08:00:00Z"))
+        self.assertEqual(len(streamed), 2)
+        sha, payload = streamed[0]
+        self.assertEqual(len(sha), 64)
+        self.assertEqual(
+            [r["running_style"] for r in payload["room_user_detail"]["trained_chara_array"]],
+            [2, 3, 4],
+        )
+        self.assertEqual(payload["first_observed_at"], "2026-11-08T06:40:00Z")
+        self.assertEqual(payload["collected_at"], "2026-11-08T06:40:00Z")
+        self.assertEqual(streamed[1][1]["room_info"]["race_instance_id"], cfg["event_id"])
+        self.assertEqual(streamed[1][1]["room_info"]["season"], cfg["season"])
+
+        # Verify _upsert_captures sums rowcount across multiple pages for SQLite fallback imports.
+        batch_cur = MagicMock()
+        batch_cur.rowcount = 2
+        batch_db = MagicMock()
+        batch_db.__enter__.return_value = batch_db
+        batch_db.cursor.return_value.__enter__.return_value = batch_cur
+        with patch.object(lobby_ingest, "execute_values") as multi_exec:
+            total = lobby_ingest._upsert_captures(batch_db, [("r",) * 7] * 5, page_size=2)
+        self.assertEqual(multi_exec.call_count, 3)
+        self.assertEqual(total, 6)
 
 
 if __name__ == "__main__":

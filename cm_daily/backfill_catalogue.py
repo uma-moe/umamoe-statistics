@@ -1115,7 +1115,8 @@ def process_export(
         box = get_storagebox()
         box.cleanup_job(state["job"]["remoteFilename"], state["job"]["sha256"], "-umamoe-backfill-")
 
-    # Clean large local SQLite and private intermediates so 7 consecutive CMs stay disk-bounded.
+    # Clean large local SQLite, private intermediates, and uploaded R2 snapshot payloads
+    # once R2 + PostgreSQL publication succeeds so completed runs stay small on disk.
     if state.get("published") or db is None:
         for stale in (
             full_dir / "result.sqlite",
@@ -1123,11 +1124,14 @@ def process_export(
             full_dir / "team-inputs.private.json",
             stage_path,
             output_dir / "snapshot-inputs.private.sqlite",
+            output_dir / "lobby-inputs.private.json",
         ):
             if stale.exists():
                 stale.unlink()
         if skills_dir.exists():
             shutil.rmtree(skills_dir)
+        if state.get("published") and not skip_r2 and (output_dir / "data").exists():
+            shutil.rmtree(output_dir / "data")
 
     state["phase"] = "complete"
     if publish_summary:

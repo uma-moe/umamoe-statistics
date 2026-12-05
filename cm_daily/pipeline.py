@@ -19,7 +19,7 @@ from campaigns import CAMPAIGNS, campaign_environment, campaign_root, snapshot_b
 from engine_provenance import check_engine_compatibility as _check_engine_compatibility
 from artifact_lifecycle import local_result_status,retire_verified_transport,publication_checkpoint,retire_consumed_screening,selection_checkpoint,retire_selected_screening
 from catalogue_retention import retire_catalogues
-from lobby_ingest import ingest_campaign
+from lobby_ingest import ingest_campaign, postgres_lobby_tables_available, stream_postgres_captures
 from resources import fetch_and_freeze, verify_resource_bundle
 from storagebox import get_storagebox
 from r2_publish import publish_snapshot_assets, publish_usage_and_activate_manifest
@@ -427,7 +427,7 @@ def freeze(db,date,preview=False,cutoff_override=None,overwrite=False):
   c.execute('SELECT 1 FROM cm_daily_runs WHERE campaign_id=%s AND study_date=%s',(CAMPAIGN,date));already_frozen=c.fetchone()
  if not already_frozen:
   ingest_summary = ingest_campaign(db, CAMPAIGN, cutoff)
-  print(json.dumps({'phase':'lobby-sqlite-import',**ingest_summary}),flush=True)
+  print(json.dumps({'phase':'lobby-ingest',**ingest_summary}),flush=True)
  with db:
   with db.cursor() as c:
    c.execute('SELECT state FROM cm_daily_runs WHERE campaign_id=%s AND study_date=%s',(CAMPAIGN,date));old=c.fetchone()
@@ -440,10 +440,17 @@ def freeze(db,date,preview=False,cutoff_override=None,overwrite=False):
    campaign_day=(dt.date.fromisoformat(date)-dt.date.fromisoformat(campaign_start)).days+1
    assert campaign_day>=1,'Study date precedes the configured campaign start'
    hashes=[]
+   seen_shas=set()
+   if postgres_lobby_tables_available(db):
+    for sha,payload in stream_postgres_captures(db,CAMPAIGN,cutoff):
+     write(source/(sha+'.json'),payload);seen_shas.add(sha);hashes.append(sha)
    with db.cursor(name='cm_freeze_captures') as stream:
     stream.itersize=100
     stream.execute('SELECT capture_sha256,payload FROM cm_team_captures WHERE event_id=%s AND COALESCE(archived_at,ingested_at)<=%s AND captured_at<=%s ORDER BY capture_sha256',(CONFIG['event_id'],cutoff,cutoff))
-    for sha,payload in stream:write(source/(sha+'.json'),payload);hashes.append(sha)
+    for sha,payload in stream:
+     if sha in seen_shas:continue
+     write(source/(sha+'.json'),payload);seen_shas.add(sha);hashes.append(sha)
+   hashes.sort()
    assert len(hashes)>=3,f'Insufficient {CAMPAIGN.upper()} captures'
    write(root/'capture-manifest.private.json',{'cutoff':cutoff,'captureSha256s':hashes})
    provenance=root/'provenance';provenance.mkdir(exist_ok=True)
@@ -1173,11 +1180,16 @@ def process(db,date,prepare_only=False,preview=False,overwrite=False):
  cleanup_generated(root)
  for private_inputs in root.rglob('team-inputs.private.json'):
   private_inputs.unlink()
- # Captures were frozen for reproducibility; original originals remain in PG.
- # Keep small provenance, selection and compact snapshots, not duplicate captures.
+ # Captures were frozen for reproducibility; originals remain in PG.
+ # Uploaded snapshot payloads live in R2 and PG; remove local duplicates while keeping small receipts.
  for p in (root/'captures').glob('*.json'):p.unlink()
+ snapshot_dir=root/'snapshot'
+ for stale_dir in (snapshot_dir/'skills.private',snapshot_dir/'data'):
+  if stale_dir.exists():shutil.rmtree(stale_dir)
+ legacy_inputs=snapshot_dir/'lobby-inputs.private.json'
+ if legacy_inputs.exists():legacy_inputs.unlink()
  state['phase']='complete';save(db,state)
- print(json.dumps({'date':date,'complete':True,'intermediatesCleaned':True}),flush=True)
+ print(json.dumps({'date':date,'complete':True,'intermediatesCleaned':True,'snapshotAssetsCleaned':True}),flush=True)
 
 def main():
  _install_signal_handlers()

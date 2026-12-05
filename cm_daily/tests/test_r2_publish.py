@@ -15,6 +15,7 @@ class FakeR2Client:
     def __init__(self):
         self.objects: dict[tuple[str, str], dict] = {}
         self.puts_order: list[str] = []
+        self.deleted_keys: list[str] = []
 
     def upload_file(self, filename: str, bucket: str, key: str, ExtraArgs=None):
         body = pathlib.Path(filename).read_bytes()
@@ -38,6 +39,17 @@ class FakeR2Client:
             err.response = {"Error": {"Code": "NoSuchKey"}}
             raise err
         return {"Body": io.BytesIO(self.objects[(Bucket, Key)]["body"])}
+
+    def list_objects_v2(self, Bucket: str, Prefix: str = "", ContinuationToken=None):
+        keys = sorted(k for (b, k) in self.objects if b == Bucket and k.startswith(Prefix))
+        return {"Contents": [{"Key": k} for k in keys], "IsTruncated": False}
+
+    def delete_objects(self, Bucket: str, Delete: dict):
+        for obj in Delete.get("Objects", []):
+            key = obj["Key"]
+            self.objects.pop((Bucket, key), None)
+            self.deleted_keys.append(key)
+        return {"Deleted": Delete.get("Objects", [])}
 
 
 class R2PublishTests(unittest.TestCase):
@@ -107,6 +119,123 @@ class R2PublishTests(unittest.TestCase):
             self.assertEqual(manifest["snapshots"][0]["snapshotId"], sid)
             self.assertEqual(manifest["snapshots"][0]["basePath"], f"/cm/{sid}")
             self.assertEqual(len(manifest["snapshots"]), 2)
+
+    def test_activating_newer_daily_snapshot_replaces_same_cm_and_deletes_superseded_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_root = pathlib.Path(tmp)
+            new_sid = "cm23-2026-12-04"
+            self._create_public_snapshot(out_root, new_sid)
+
+            fake = FakeR2Client()
+            fake.put_object(Bucket="umamoe-data", Key="cm/cm23-2026-12-03/snapshot.json", Body=b"{}")
+            fake.put_object(Bucket="umamoe-data", Key="cm/cm23-2026-12-03/teams/0.json", Body=b"{}")
+            fake.put_object(Bucket="umamoe-data", Key="cm/cm22-2026-11-26/snapshot.json", Body=b"{}")
+            fake.put_object(
+                Bucket="umamoe-data",
+                Key="cm/manifest.json",
+                Body=json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "snapshots": [
+                            {
+                                "snapshotId": "cm23-2026-12-03",
+                                "cmId": "cm23",
+                                "publishedAt": "2026-12-03T18:02:11+00:00",
+                            },
+                            {
+                                "snapshotId": "cm22-2026-11-26",
+                                "cmId": "cm22",
+                                "publishedAt": "2026-11-26T16:13:53+00:00",
+                            },
+                        ],
+                    }
+                ).encode("utf-8"),
+            )
+            fake.puts_order.clear()
+
+            r2_publish.publish_snapshot_assets(
+                out_root, new_sid, client=fake, bucket="umamoe-data", prefix="cm", concurrency=2
+            )
+            manifest = r2_publish.publish_usage_and_activate_manifest(
+                out_root,
+                {"snapshotId": new_sid, "cmId": "cm23", "label": "CM23 · 2026-12-04 · 10 million races"},
+                {"totalPlayers": 20},
+                published_at="2026-12-04T11:01:21+00:00",
+                client=fake,
+                bucket="umamoe-data",
+                prefix="cm",
+            )
+
+            self.assertEqual([s["snapshotId"] for s in manifest["snapshots"]], ["cm23-2026-12-04", "cm22-2026-11-26"])
+            self.assertEqual(
+                sorted(fake.deleted_keys),
+                ["cm/cm23-2026-12-03/snapshot.json", "cm/cm23-2026-12-03/teams/0.json"],
+            )
+            self.assertNotIn(("umamoe-data", "cm/cm23-2026-12-03/snapshot.json"), fake.objects)
+            self.assertIn(("umamoe-data", "cm/cm22-2026-11-26/snapshot.json"), fake.objects)
+            self.assertIn(("umamoe-data", "cm/cm23-2026-12-04/snapshot.json"), fake.objects)
+
+    def test_superseded_cleanup_failure_does_not_abort_manifest_activation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_root = pathlib.Path(tmp)
+            fake = FakeR2Client()
+            fake.put_object(
+                Bucket="umamoe-data",
+                Key="cm/manifest.json",
+                Body=json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "snapshots": [{"snapshotId": "cm23-2026-12-03", "cmId": "cm23"}],
+                    }
+                ).encode("utf-8"),
+            )
+
+            def fail_list(**_kwargs):
+                raise RuntimeError("transient R2 error")
+
+            fake.list_objects_v2 = fail_list
+            manifest = r2_publish.publish_usage_and_activate_manifest(
+                out_root,
+                {"snapshotId": "cm23-2026-12-04", "cmId": "cm23"},
+                client=fake,
+                bucket="umamoe-data",
+                prefix="cm",
+            )
+            self.assertEqual([s["snapshotId"] for s in manifest["snapshots"]], ["cm23-2026-12-04"])
+
+    def test_prune_superseded_snapshots_dry_run_and_apply(self):
+        fake = FakeR2Client()
+        fake.put_object(Bucket="umamoe-data", Key="cm/cm23-2026-12-04/snapshot.json", Body=b"{}")
+        fake.put_object(Bucket="umamoe-data", Key="cm/cm23-2026-12-03/snapshot.json", Body=b"{}")
+        fake.put_object(Bucket="umamoe-data", Key="cm/cm22-2026-11-26/snapshot.json", Body=b"{}")
+        fake.put_object(
+            Bucket="umamoe-data",
+            Key="cm/manifest.json",
+            Body=json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "snapshots": [
+                        {"snapshotId": "cm23-2026-12-04", "cmId": "cm23", "publishedAt": "2026-12-04T11:00:00+00:00"},
+                        {"snapshotId": "cm23-2026-12-03", "cmId": "cm23", "publishedAt": "2026-12-03T18:00:00+00:00"},
+                        {"snapshotId": "cm22-2026-11-26", "cmId": "cm22", "publishedAt": "2026-11-26T16:00:00+00:00"},
+                    ],
+                }
+            ).encode("utf-8"),
+        )
+
+        dry = r2_publish.prune_superseded_snapshots(apply=False, client=fake, bucket="umamoe-data", prefix="cm")
+        self.assertEqual(dry["kept"], ["cm23-2026-12-04", "cm22-2026-11-26"])
+        self.assertEqual(dry["superseded"], ["cm23-2026-12-03"])
+        self.assertEqual(dry["deletedObjects"], {})
+        self.assertIn(("umamoe-data", "cm/cm23-2026-12-03/snapshot.json"), fake.objects)
+
+        applied = r2_publish.prune_superseded_snapshots(apply=True, client=fake, bucket="umamoe-data", prefix="cm")
+        self.assertEqual(applied["deletedObjects"], {"cm23-2026-12-03": 1})
+        self.assertNotIn(("umamoe-data", "cm/cm23-2026-12-03/snapshot.json"), fake.objects)
+        self.assertIn(("umamoe-data", "cm/cm23-2026-12-04/snapshot.json"), fake.objects)
+        self.assertIn(("umamoe-data", "cm/cm22-2026-11-26/snapshot.json"), fake.objects)
+        updated = json.loads(fake.objects[("umamoe-data", "cm/manifest.json")]["body"])
+        self.assertEqual([s["snapshotId"] for s in updated["snapshots"]], ["cm23-2026-12-04", "cm22-2026-11-26"])
 
 
 if __name__ == "__main__":
