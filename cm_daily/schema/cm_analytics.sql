@@ -192,6 +192,18 @@ CREATE TABLE IF NOT EXISTS cm_analytics.simulation_aggregate_payloads (
         FOREIGN KEY (snapshot_id) REFERENCES cm_analytics.simulation_snapshots(snapshot_id) ON DELETE RESTRICT
 );
 
+CREATE TABLE IF NOT EXISTS cm_analytics.cm_snapshot_owners (
+    snapshot_id text NOT NULL,
+    viewer_id text NOT NULL,
+    owner_key text NOT NULL,
+    CONSTRAINT cm_snapshot_owners_pkey PRIMARY KEY (snapshot_id, viewer_id, owner_key),
+    CONSTRAINT cm_snapshot_owners_snapshot_id_fkey
+        FOREIGN KEY (snapshot_id) REFERENCES cm_analytics.simulation_snapshots(snapshot_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_cm_snapshot_owners_snapshot_owner
+    ON cm_analytics.cm_snapshot_owners USING btree (snapshot_id, owner_key);
+
 ALTER TABLE cm_analytics.cm_daily_priors
     DROP CONSTRAINT IF EXISTS cm_daily_priors_snapshot_id_fkey;
 ALTER TABLE cm_analytics.cm_daily_priors
@@ -200,7 +212,7 @@ ALTER TABLE cm_analytics.cm_daily_priors
 
 -- Grant least-privilege read access to cross-service consumers when their roles exist.
 -- `honsemoe` (umamoe-backend) serves GET /api/v4/cm/teams and reads only the 3 simulation
--- tables plus the 2 viewer_id bridge tables (`cm_known_teams`, `cm_daily_priors`).
+-- tables plus the viewer_id bridge tables (`cm_snapshot_owners`, `cm_known_teams`, `cm_daily_priors`).
 -- `simdata_ro` (optional read-only role for umamoe-simdata-api) stays isolated to the
 -- 4 anonymized `simulation_*` tables.
 DO $$
@@ -211,6 +223,7 @@ BEGIN
             cm_analytics.simulation_snapshots,
             cm_analytics.simulation_teams,
             cm_analytics.simulation_builds,
+            cm_analytics.cm_snapshot_owners,
             cm_analytics.cm_known_teams,
             cm_analytics.cm_daily_priors
             TO honsemoe';

@@ -17,6 +17,7 @@ EXPECTED_TABLES = frozenset(
         "cm_known_teams",
         "cm_benched_teams",
         "cm_team_reviews",
+        "cm_snapshot_owners",
         "simulation_snapshots",
         "simulation_builds",
         "simulation_teams",
@@ -27,6 +28,7 @@ BACKEND_READER_ROLE = "honsemoe"
 BACKEND_READ_TABLES = (
     "cm_daily_priors",
     "cm_known_teams",
+    "cm_snapshot_owners",
     "simulation_builds",
     "simulation_snapshots",
     "simulation_teams",

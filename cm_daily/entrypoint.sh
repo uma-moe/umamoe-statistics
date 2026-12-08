@@ -97,6 +97,9 @@ case "$MODE" in
     backfill)
         run_interruptible python -u -m cm_daily.backfill_catalogue
         ;;
+    backfill-snapshot-owners)
+        run_interruptible python -u -m cm_daily.backfill_snapshot_owners
+        ;;
     scheduled)
         last_freeze_date=""
         while [ "$STOPPED" -eq 0 ]; do

@@ -33,6 +33,7 @@ class ApplySchemaTests(unittest.TestCase):
             self.assertIn(f"cm_analytics.{table}", simdata_block)
         self.assertNotIn("cm_known_teams", simdata_block)
         self.assertNotIn("cm_daily_priors", simdata_block)
+        self.assertNotIn("cm_snapshot_owners", simdata_block)
 
     def test_apply_schema_verifies_all_tables_and_backend_grants(self):
         mock_cur = MagicMock()
@@ -47,7 +48,7 @@ class ApplySchemaTests(unittest.TestCase):
             result,
             {
                 "schema": "cm_analytics",
-                "tables": 11,
+                "tables": 12,
                 "applied": True,
                 "backend_read_grants": {
                     "role": "honsemoe",

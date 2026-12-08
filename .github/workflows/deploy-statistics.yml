@@ -66,6 +66,7 @@ on:
           - once
           - ingest-only
           - fetch-resources
+          - backfill-snapshot-owners
 
 permissions:
   contents: read

@@ -54,6 +54,7 @@ class OverwriteTests(unittest.TestCase):
             tables,
             [
                 "cm_daily_priors",
+                "cm_snapshot_owners",
                 "simulation_aggregate_payloads",
                 "simulation_teams",
                 "simulation_builds",

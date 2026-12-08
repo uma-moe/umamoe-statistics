@@ -335,6 +335,7 @@ def freeze_cutoff(date,override=None):
 
 def _delete_snapshot_for_overwrite(cursor,sid):
  cursor.execute('DELETE FROM cm_daily_priors WHERE snapshot_id=%s',(sid,))
+ cursor.execute('DELETE FROM cm_snapshot_owners WHERE snapshot_id=%s',(sid,))
  cursor.execute('DELETE FROM simulation_aggregate_payloads WHERE snapshot_id=%s',(sid,))
  cursor.execute('DELETE FROM simulation_teams WHERE snapshot_id=%s',(sid,))
  cursor.execute('DELETE FROM simulation_builds WHERE snapshot_id=%s',(sid,))
@@ -786,6 +787,29 @@ def materialize_known_teams(cursor,sid,players,current_signatures):
   '''+candidates_from+' '+candidates_where+''' ON CONFLICT DO NOTHING''',(sid,campaign))
  return cursor.rowcount
 
+def persist_snapshot_owners(cursor,sid,players,campaign):
+ """Record private viewer_id -> anonymous owner_key mappings for this snapshot."""
+ rows=[(sid,str(viewer),f'p{owner}') for owner,viewer in players.items() if str(viewer).strip()]
+ if rows:
+  execute_values(
+   cursor,
+   'INSERT INTO cm_snapshot_owners(snapshot_id,viewer_id,owner_key) VALUES %s ON CONFLICT DO NOTHING',
+   rows,
+   page_size=1000,
+  )
+ cursor.execute(
+  '''INSERT INTO cm_snapshot_owners(snapshot_id,viewer_id,owner_key)
+     SELECT DISTINCT t.snapshot_id, k.viewer_id, t.owner_key
+     FROM cm_known_teams k
+     JOIN simulation_teams t
+       ON t.snapshot_id = %s
+      AND t.team_id = k.team_data->>'teamId'
+     WHERE k.campaign_id = %s
+       AND k.team_data ? 'teamId'
+     ON CONFLICT DO NOTHING''',
+  (sid,campaign),
+ )
+
 def _publish_streaming(db,root,output,state,status,dry_run):
  """Publish one team shard at a time; memory is independent of build JSON size."""
  snapshot=read(output/'manifest.json')['snapshots'][0];sid=snapshot['snapshotId'];folder=output/'data'/sid
@@ -845,6 +869,8 @@ def _publish_streaming(db,root,output,state,status,dry_run):
     newly_added=mark_new_teams(c,sid,priors) if not existing else 0
     newly_benched=register_benched_teams(c,sid,priors) if not existing else 0
     historical_copied=materialize_known_teams(c,sid,screen_players,current_signatures) if not existing else 0
+    if not existing:
+     persist_snapshot_owners(c,sid,screen_players,CAMPAIGN)
     if not existing:
      assert evaluated_stored==team_count
      c.execute('SELECT count(*) FROM simulation_teams WHERE snapshot_id=%s AND NOT is_benched AND NOT is_historical',(sid,));assert c.fetchone()[0]==team_count-newly_benched
@@ -913,6 +939,8 @@ def publish(db,root,output,state,status,dry_run=False):
    newly_added=mark_new_teams(c,sid,priors) if not existing else 0
    newly_benched=register_benched_teams(c,sid,priors) if not existing else 0
    historical_copied=materialize_known_teams(c,sid,players,current_signatures) if not existing else 0
+   if not existing:
+    persist_snapshot_owners(c,sid,players,CAMPAIGN)
    if not existing:
     assert evaluated_stored==len(teams)
     c.execute('SELECT count(*) FROM simulation_teams WHERE snapshot_id=%s AND NOT is_benched AND NOT is_historical',(sid,));assert c.fetchone()[0]==len(teams)-newly_benched
