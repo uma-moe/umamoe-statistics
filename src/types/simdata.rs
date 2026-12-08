@@ -95,6 +95,7 @@ pub enum StatField {
     Power,
     Guts,
     Wit,
+    SkillPoints,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,6 +231,7 @@ pub struct TeamDistributionRow {
     pub averageWinRate: Option<f64>,
     pub median: Option<f64>,
     pub topDecile: Option<f64>,
+    pub percentiles: Option<Vec<f64>>,
     pub binIndex: Option<i32>,
     pub binCount: Option<i32>,
     pub observedMin: Option<f64>,
@@ -317,6 +319,8 @@ pub struct TeamDistributionResponse {
     pub averageWinRate: Option<f64>,
     pub median: Option<f64>,
     pub topDecile: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percentiles: Option<Vec<f64>>,
     pub bins: Vec<DistributionBin>,
 }
 

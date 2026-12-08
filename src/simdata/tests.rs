@@ -694,6 +694,7 @@ async fn teamSearchCompilesLowerBoundExclusionsDetailsAndPagination() {
             "details": [
                 { "kind": "number", "field": "speed", "min": 1500 },
                 { "kind": "number", "field": "wit", "max": 1200 },
+                { "kind": "number", "field": "skillPoints", "min": 3200, "max": 5200 },
                 { "kind": "aptitude", "field": "distance", "mode": "atLeast", "grade": 7 },
                 { "kind": "skill", "id": 200331, "exclude": true },
                 { "kind": "support", "id": 30028, "lb": 4 }
@@ -715,11 +716,14 @@ async fn teamSearchCompilesLowerBoundExclusionsDetailsAndPagination() {
     let (sql2, params2) = &log2[1];
     assert!(sql2.contains("JOIN simulation_builds b1"));
     assert!(sql2.contains("public_data->'stats'->>4"));
+    assert!(sql2.contains("(b1.public_data->>'skillPoints')::int"));
     assert!(sql2.contains("strpos('gfedcbas', lower(b1.public_data->'aptitudes'->>0))"));
     assert!(sql2.contains("jsonb_array_elements(b1.public_data->'skills')"));
     assert!(sql2.contains("jsonb_array_elements(b1.public_data->'deck')"));
     assert!(sql2.contains("NOT ("));
     assert!(params2.contains(&QueryParam::Int(1500)));
+    assert!(params2.contains(&QueryParam::Int(3200)));
+    assert!(params2.contains(&QueryParam::Int(5200)));
     assert!(params2.contains(&QueryParam::Int(200331)));
     assert!(params2.contains(&QueryParam::Int(30028)));
 
@@ -728,6 +732,7 @@ async fn teamSearchCompilesLowerBoundExclusionsDetailsAndPagination() {
         json!([{ "exclude": true }, {}, {}]),
         json!([{ "style": 1 }, { "style": 2 }, { "style": 3 }, { "style": 4 }]),
         json!([{ "details": [{ "kind": "number", "field": "speed" }] }]),
+        json!([{ "details": [{ "kind": "number", "field": "skillPoints", "min": 5000, "max": 3000 }] }]),
         json!([{ "details": [{ "kind": "skill", "id": 200331, "lb": 1 }] }]),
     ] {
         let enc =
@@ -748,12 +753,14 @@ async fn teamSearchCompilesLowerBoundExclusionsDetailsAndPagination() {
 #[tokio::test]
 async fn teamDistributionFormatsBinsQuantilesZeroesAndModes() {
     let mut state = MockState::default();
+    let sample_percentiles: Vec<f64> = (0..=100).map(|p| f64::from(p) / 200.0).collect();
     state.distributions = vec![
         TeamDistributionRow {
             totalTeams: 3,
             averageWinRate: Some(0.48333333333333334),
             median: Some(0.31),
             topDecile: Some(0.48),
+            percentiles: Some(sample_percentiles.clone()),
             binIndex: Some(7),
             binCount: Some(2),
             observedMin: Some(0.3),
@@ -764,6 +771,7 @@ async fn teamDistributionFormatsBinsQuantilesZeroesAndModes() {
             averageWinRate: Some(0.48333333333333334),
             median: Some(0.31),
             topDecile: Some(0.48),
+            percentiles: Some(sample_percentiles),
             binIndex: Some(15),
             binCount: Some(1),
             observedMin: Some(0.6),
@@ -782,6 +790,8 @@ async fn teamDistributionFormatsBinsQuantilesZeroesAndModes() {
     assert_eq!(body["totalTeams"], 3);
     assert_eq!(body["median"], 0.31);
     assert_eq!(body["topDecile"], 0.48);
+    assert_eq!(body["percentiles"].as_array().unwrap().len(), 101);
+    assert_eq!(body["percentiles"][90], 0.45);
     assert_eq!(
         body["bins"],
         json!([
@@ -792,6 +802,10 @@ async fn teamDistributionFormatsBinsQuantilesZeroesAndModes() {
 
     let log = store.sqlLog();
     assert!(log[0].0.contains("percentile_cont(0.5)"));
+    assert!(log[0].0.contains("percentile_cont(ARRAY[0.00, 0.01"));
+    assert!(log[0]
+        .0
+        .contains("1.00]::double precision[]) WITHIN GROUP (ORDER BY lower_bound) AS percentiles"));
     assert!(log[0].0.contains("owner_rank = 1"));
     assert!(log[0].0.contains("observed_rate DESC NULLS LAST"));
 
@@ -813,6 +827,7 @@ async fn teamDistributionFormatsBinsQuantilesZeroesAndModes() {
         averageWinRate: Some(0.0),
         median: Some(0.0),
         topDecile: Some(0.0),
+        percentiles: None,
         binIndex: Some(0),
         binCount: Some(1),
         observedMin: Some(0.0),
@@ -825,6 +840,7 @@ async fn teamDistributionFormatsBinsQuantilesZeroesAndModes() {
     )
     .await;
     assert_eq!(bz["averageWinRate"], 0.0);
+    assert!(bz.get("percentiles").is_none());
     assert_eq!(bz["bins"].as_array().unwrap().len(), 1);
 }
 

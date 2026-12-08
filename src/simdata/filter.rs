@@ -214,6 +214,7 @@ fn parseDetails(value: Option<&Value>) -> Result<Vec<DetailFilter>, ()> {
                     Some("power") => StatField::Power,
                     Some("guts") => StatField::Guts,
                     Some("wit") => StatField::Wit,
+                    Some("skillPoints") => StatField::SkillPoints,
                     _ => return Err(()),
                 };
                 let min = parseIntRangeOpt(obj.get("min"), 0, 100_000)?;
@@ -422,14 +423,14 @@ fn compileDetails(
         let build = format!("b{member}");
         match filter {
             DetailFilter::Number { field, min, max } => {
-                let index = match field {
-                    StatField::Speed => 0,
-                    StatField::Stamina => 1,
-                    StatField::Power => 2,
-                    StatField::Guts => 3,
-                    StatField::Wit => 4,
+                let expr = match field {
+                    StatField::Speed => format!("({build}.public_data->'stats'->>0)::int"),
+                    StatField::Stamina => format!("({build}.public_data->'stats'->>1)::int"),
+                    StatField::Power => format!("({build}.public_data->'stats'->>2)::int"),
+                    StatField::Guts => format!("({build}.public_data->'stats'->>3)::int"),
+                    StatField::Wit => format!("({build}.public_data->'stats'->>4)::int"),
+                    StatField::SkillPoints => format!("({build}.public_data->>'skillPoints')::int"),
                 };
-                let expr = format!("({build}.public_data->'stats'->>{index})::int");
                 let mut clauses = Vec::new();
                 if let Some(min_val) = min {
                     values.push(QueryParam::Int(*min_val));
@@ -625,6 +626,11 @@ pub(crate) fn buildTeamDistributionSql(
         "TRUE"
     };
 
+    let percentile_fractions = (0..=100)
+        .map(|p| format!("{:.2}", f64::from(p) / 100.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+
     let sql = format!(
         "
         WITH cohort_ranked AS MATERIALIZED (
@@ -651,7 +657,8 @@ pub(crate) fn buildTeamDistributionSql(
             SELECT count(*)::int AS total_teams,
                    avg(observed_rate) AS average_win_rate,
                    percentile_cont(0.5) WITHIN GROUP (ORDER BY lower_bound) AS median,
-                   percentile_cont(0.9) WITHIN GROUP (ORDER BY lower_bound) AS top_decile
+                   percentile_cont(0.9) WITHIN GROUP (ORDER BY lower_bound) AS top_decile,
+                   percentile_cont(ARRAY[{percentile_fractions}]::double precision[]) WITHIN GROUP (ORDER BY lower_bound) AS percentiles
             FROM selected
         ), bins AS (
             SELECT GREATEST(0, LEAST(32, floor(lower_bound * 33)::int)) AS bin_index,
@@ -663,6 +670,7 @@ pub(crate) fn buildTeamDistributionSql(
             GROUP BY 1
         )
         SELECT stats.total_teams, stats.average_win_rate, stats.median, stats.top_decile,
+               stats.percentiles,
                bins.bin_index, bins.bin_count, bins.observed_min, bins.observed_max
         FROM stats LEFT JOIN bins ON TRUE
         ORDER BY bins.bin_index

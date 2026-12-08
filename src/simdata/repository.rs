@@ -331,15 +331,21 @@ impl SimDataStore for PostgresSimDataStore {
             let rows = self.queryRows(&sql, &sql_params).await?;
             Ok(rows
                 .into_iter()
-                .map(|row| TeamDistributionRow {
-                    totalTeams: row.get("total_teams"),
-                    averageWinRate: row.get("average_win_rate"),
-                    median: row.get("median"),
-                    topDecile: row.get("top_decile"),
-                    binIndex: row.get("bin_index"),
-                    binCount: row.get("bin_count"),
-                    observedMin: row.get("observed_min"),
-                    observedMax: row.get("observed_max"),
+                .map(|row| {
+                    let percentiles = row
+                        .get::<_, Option<Vec<Option<f64>>>>("percentiles")
+                        .and_then(|vals| vals.into_iter().collect::<Option<Vec<f64>>>());
+                    TeamDistributionRow {
+                        totalTeams: row.get("total_teams"),
+                        averageWinRate: row.get("average_win_rate"),
+                        median: row.get("median"),
+                        topDecile: row.get("top_decile"),
+                        percentiles,
+                        binIndex: row.get("bin_index"),
+                        binCount: row.get("bin_count"),
+                        observedMin: row.get("observed_min"),
+                        observedMax: row.get("observed_max"),
+                    }
                 })
                 .collect())
         })
