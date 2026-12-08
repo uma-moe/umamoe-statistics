@@ -170,6 +170,7 @@ pub(crate) async fn getTeamDistribution(
                     averageWinRate: first.and_then(|r| r.averageWinRate),
                     median: first.and_then(|r| r.median),
                     topDecile: first.and_then(|r| r.topDecile),
+                    percentiles: first.and_then(|r| r.percentiles.clone()),
                     bins,
                 },
                 CACHE_CONTROL_SEARCH,
