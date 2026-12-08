@@ -67,6 +67,7 @@ on:
           - ingest-only
           - fetch-resources
           - backfill-snapshot-owners
+          - retire-catalogues
 
 permissions:
   contents: read

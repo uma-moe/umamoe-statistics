@@ -100,6 +100,9 @@ case "$MODE" in
     backfill-snapshot-owners)
         run_interruptible python -u -m cm_daily.backfill_snapshot_owners
         ;;
+    retire-catalogues)
+        run_interruptible python -u -m cm_daily.catalogue_retention --apply
+        ;;
     scheduled)
         last_freeze_date=""
         while [ "$STOPPED" -eq 0 ]; do
