@@ -197,3 +197,33 @@ ALTER TABLE cm_analytics.cm_daily_priors
 ALTER TABLE cm_analytics.cm_daily_priors
     ADD CONSTRAINT cm_daily_priors_snapshot_id_fkey
     FOREIGN KEY (snapshot_id) REFERENCES cm_analytics.simulation_snapshots(snapshot_id);
+
+-- Grant least-privilege read access to cross-service consumers when their roles exist.
+-- `honsemoe` (umamoe-backend) serves GET /api/v4/cm/teams and reads only the 3 simulation
+-- tables plus the 2 viewer_id bridge tables (`cm_known_teams`, `cm_daily_priors`).
+-- `simdata_ro` (optional read-only role for umamoe-simdata-api) stays isolated to the
+-- 4 anonymized `simulation_*` tables.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'honsemoe') THEN
+        EXECUTE 'GRANT USAGE ON SCHEMA cm_analytics TO honsemoe';
+        EXECUTE 'GRANT SELECT ON
+            cm_analytics.simulation_snapshots,
+            cm_analytics.simulation_teams,
+            cm_analytics.simulation_builds,
+            cm_analytics.cm_known_teams,
+            cm_analytics.cm_daily_priors
+            TO honsemoe';
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'simdata_ro') THEN
+        EXECUTE 'GRANT USAGE ON SCHEMA cm_analytics TO simdata_ro';
+        EXECUTE 'GRANT SELECT ON
+            cm_analytics.simulation_snapshots,
+            cm_analytics.simulation_builds,
+            cm_analytics.simulation_teams,
+            cm_analytics.simulation_aggregate_payloads
+            TO simdata_ro';
+    END IF;
+END
+$$;

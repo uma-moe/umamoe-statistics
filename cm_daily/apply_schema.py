@@ -23,6 +23,14 @@ EXPECTED_TABLES = frozenset(
         "simulation_aggregate_payloads",
     )
 )
+BACKEND_READER_ROLE = "honsemoe"
+BACKEND_READ_TABLES = (
+    "cm_daily_priors",
+    "cm_known_teams",
+    "simulation_builds",
+    "simulation_snapshots",
+    "simulation_teams",
+)
 
 
 def load_schema_sql(path: pathlib.Path | None = None) -> str:
@@ -43,10 +51,54 @@ def apply_schema(conn, schema_sql: str | None = None) -> dict:
                 """
             )
             found = {row[0] for row in cur.fetchall()}
-    missing = sorted(EXPECTED_TABLES - found)
-    if missing:
-        raise RuntimeError(f"cm_analytics schema verification missing tables: {', '.join(missing)}")
-    return {"schema": "cm_analytics", "tables": len(found), "applied": True}
+            missing = sorted(EXPECTED_TABLES - found)
+            if missing:
+                raise RuntimeError(
+                    f"cm_analytics schema verification missing tables: {', '.join(missing)}"
+                )
+            cur.execute(
+                """
+                SELECT
+                    has_schema_privilege(r.oid, 'cm_analytics', 'USAGE') AS schema_usage,
+                    ARRAY(
+                        SELECT tbl
+                        FROM unnest(%s::text[]) AS tbl
+                        WHERE NOT has_table_privilege(r.oid, 'cm_analytics.' || tbl, 'SELECT')
+                        ORDER BY tbl
+                    ) AS missing_tables
+                FROM pg_roles r
+                WHERE r.rolname = %s
+                """,
+                (list(BACKEND_READ_TABLES), BACKEND_READER_ROLE),
+            )
+            grant_row = cur.fetchone()
+
+    if grant_row is None:
+        backend_grants = {"role": BACKEND_READER_ROLE, "role_exists": False}
+    else:
+        schema_usage = bool(grant_row[0])
+        missing_tables = list(grant_row[1] or [])
+        backend_grants = {
+            "role": BACKEND_READER_ROLE,
+            "role_exists": True,
+            "schema_usage": schema_usage,
+            "missing_tables": missing_tables,
+        }
+        if not schema_usage or missing_tables:
+            print(
+                f"apply_schema warning: role '{BACKEND_READER_ROLE}' still lacks cm_analytics privileges "
+                f"(schema_usage={schema_usage}, missing_tables={missing_tables}); "
+                "ensure schema/table owner grants USAGE on schema cm_analytics and SELECT on required tables",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    return {
+        "schema": "cm_analytics",
+        "tables": len(found),
+        "applied": True,
+        "backend_read_grants": backend_grants,
+    }
 
 
 def main(dsn: str | None = None) -> None:
