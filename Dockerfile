@@ -15,6 +15,7 @@ RUN apt-get update \
 
 COPY --from=builder /app/target/release/umamoe-statistics-generator /usr/local/bin/umamoe-statistics-generator
 COPY --from=builder /app/target/release/umamoe-simdata-api /usr/local/bin/umamoe-simdata-api
+COPY --from=builder /app/target/release/umamoe-training-analytics /usr/local/bin/umamoe-training-analytics
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 

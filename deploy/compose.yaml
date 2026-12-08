@@ -94,3 +94,30 @@ services:
       timeout: 3s
       retries: 3
       start_period: 5s
+
+  training-analytics:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: ${STATS_IMAGE:-umamoe-statistics-generator:local}
+    container_name: umamoe-training-analytics
+    entrypoint: ["/usr/local/bin/umamoe-training-analytics"]
+    cgroup_parent: umamoe-analytics.slice
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file:
+      - path: ./defaults.env
+        required: true
+      - path: ./ci-secrets.env
+        required: false
+      - path: ./analytics.env
+        required: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
