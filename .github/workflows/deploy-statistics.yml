@@ -67,6 +67,7 @@ on:
           - ingest-only
           - fetch-resources
           - backfill-snapshot-owners
+          - backfill-skill-points
           - retire-catalogues
 
 permissions:
@@ -463,6 +464,10 @@ jobs:
             if [[ "$CM_ONE_SHOT" == "overwrite-freeze" ]] && [[ "$(docker inspect -f '{{.State.Running}}' umamoe-cm-daily 2>/dev/null || true)" == "true" ]]; then
               echo "=== Restarting cm-daily to drain overwritten run ==="
               compose restart cm-daily </dev/null
+            fi
+            if [[ "$CM_ONE_SHOT" == "backfill-skill-points" ]] && [[ "$(docker inspect -f '{{.State.Running}}' umamoe-simdata-api 2>/dev/null || true)" == "true" ]]; then
+              echo "=== Restarting simdata-api to clear cached SP queries ==="
+              compose restart simdata-api </dev/null
             fi
           fi
 
