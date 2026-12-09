@@ -35,7 +35,7 @@ import pipeline as p
 from campaigns import CAMPAIGNS, campaign_root
 from player_usage import precompute_player_usage
 from r2_publish import publish_snapshot_assets, publish_usage_and_activate_manifest
-from resources import fetch_and_freeze, verify_resource_bundle
+from resources import fetch_and_freeze, load_skills, recompute_public_data_skill_points, verify_resource_bundle
 from storagebox import get_storagebox
 
 TOOLS_DIR = PKG_ROOT / "tools"
@@ -142,12 +142,20 @@ def public_data_to_source_member(card_id: int, public_data: dict) -> dict:
     }
 
 
-def enrich_public_data_fans_wins(public_data: dict, inp: dict) -> dict:
+def enrich_public_data_fans_wins(
+    public_data: dict,
+    inp: dict,
+    skills_map: dict[int, dict] | None = None,
+) -> dict:
     out = dict(public_data)
     if out.get("fans") is None and type(inp.get("fanCount")) is int and inp["fanCount"] >= 0:
         out["fans"] = inp["fanCount"]
     if out.get("wins") is None and type(inp.get("singleModeWinCount")) is int and inp["singleModeWinCount"] >= 0:
         out["wins"] = inp["singleModeWinCount"]
+    if skills_map is not None:
+        sp = recompute_public_data_skill_points(out, skills_map)
+        if sp is not None:
+            out["skillPoints"] = sp
     return out
 
 
@@ -587,6 +595,7 @@ def _publish_backfill_to_postgres(
     overwrite: bool = False,
     skip_r2: bool = False,
     r2_client=None,
+    resources_dir: str | pathlib.Path | None = None,
 ) -> dict:
     snapshot = p.read(output_dir / "manifest.json")["snapshots"][0]
     sid = snapshot["snapshotId"]
@@ -759,7 +768,12 @@ def _publish_backfill_to_postgres(
                 assert active_teams == report["teams"]
                 assert active_exposures == expected_races * 3 and active_wins == expected_races
 
-                # Carry forward CM20-22 historical/benched teams and their builds (with fans/wins backfilled).
+                # Carry forward CM20-22 historical/benched teams and their builds (with fans/wins/SP refreshed).
+                hist_skills_map = (
+                    load_skills(resources_dir)
+                    if resources_dir or os.environ.get("CM_RESOURCES_DIR") or os.environ.get("SIMDATA_RESOURCES_DIR")
+                    else None
+                )
                 hist_build_ids: set[str] = set()
                 hist_team_batch = []
                 hist_build_batch = []
@@ -808,7 +822,7 @@ def _publish_backfill_to_postgres(
                         ).fetchone()
                         assert brow is not None, f"Missing historical build {bid}"
                         inp_obj = json.loads(brow[5])
-                        pub_obj = enrich_public_data_fans_wins(json.loads(brow[6]), inp_obj)
+                        pub_obj = enrich_public_data_fans_wins(json.loads(brow[6]), inp_obj, hist_skills_map)
                         hist_build_ids.add(bid)
                         hist_build_batch.append(
                             (
@@ -1107,6 +1121,7 @@ def process_export(
             overwrite=overwrite,
             skip_r2=skip_r2,
             r2_client=r2_client,
+            resources_dir=state["resourceDir"],
         )
         state["published"] = True
         state["phase"] = "published"

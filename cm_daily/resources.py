@@ -5,6 +5,7 @@ import datetime as dt
 import gzip
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -12,6 +13,15 @@ import urllib.request
 
 DEFAULT_RESOURCES_URL = "http://192.168.100.2:3004"
 DEBUFF_EFFECT_TYPES = frozenset((9, 13, 21, 29, 31))
+EVO_SKILL_RARITY = 6
+CHARACTER_EVO_ID_FROM = 100_000_000
+INHERITED_UNIQUE_FROM = 900_000
+INHERITED_UNIQUE_TO = 1_000_000
+INHERITED_UNIQUE_BASE_COST = 200
+NEGATIVE_ICON_RE = re.compile(r"_\d{4}4\.(?:png|webp)$", re.IGNORECASE)
+UNIQUE_RARITY_DESC_RE = re.compile(r"Rarity:\s*(?:Upgraded\s+)?Unique", re.IGNORECASE)
+ANY_RARITY_DESC_RE = re.compile(r"Rarity:", re.IGNORECASE)
+WHEN_INHERITED_RE = re.compile(r"when inherited", re.IGNORECASE)
 REQUIRED_ARTIFACTS = (
     "simulator_skills.json",
     "skills.json",
@@ -152,6 +162,44 @@ def _parse_icon_id(icon_name: str | None) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _parse_non_negative_int(value) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num < 0 or not num.is_integer():
+        return None
+    return int(num)
+
+
+def _parse_positive_int(value) -> int | None:
+    parsed = _parse_non_negative_int(value)
+    return parsed if parsed is not None and parsed > 0 else None
+
+
+def _is_truthy_flag(value) -> bool:
+    return value is True or (isinstance(value, str) and value.lower() == "true")
+
+
+def _is_unique_metadata(ui: dict) -> bool:
+    if _is_truthy_flag(ui.get("unique")):
+        return True
+    desc = ui.get("description")
+    if not isinstance(desc, str):
+        return False
+    if UNIQUE_RARITY_DESC_RE.search(desc):
+        return True
+    if ANY_RARITY_DESC_RE.search(desc):
+        other_versions = ui.get("other_versions")
+        if isinstance(other_versions, list) and any(
+            isinstance(v, str) and WHEN_INHERITED_RE.search(v) for v in other_versions
+        ):
+            return True
+    return False
+
+
 def _is_debuff_simulator_skill(entry: dict) -> bool:
     for alt in entry.get("alternatives", ()):
         for eff in alt.get("effects", ()):
@@ -163,7 +211,7 @@ def _is_debuff_simulator_skill(entry: dict) -> bool:
 
 
 def load_skills(bundle_dir: str | pathlib.Path | None = None) -> dict[int, dict]:
-    """Return {skill_id: {id, name, rarity, base_cost, icon_id, is_debuff}}."""
+    """Return {skill_id: {id, name, rarity, base_cost, evolves_from, icon, icon_id, unique, inherited, is_debuff}}."""
     bundle = resolve_bundle_dir(bundle_dir)
     sim_raw = json.loads((bundle / "simulator_skills.json").read_text(encoding="utf-8"))
     ui_raw = json.loads((bundle / "skills.json").read_text(encoding="utf-8"))
@@ -176,12 +224,17 @@ def load_skills(bundle_dir: str | pathlib.Path | None = None) -> dict[int, dict]
         ui = ui_by_id.get(sid, {})
         sim = sim_by_id.get(sid, {})
         rarity = sim.get("rarity") if sim.get("rarity") is not None else ui.get("rarity", 0)
+        icon = ui.get("icon") if isinstance(ui.get("icon"), str) else ""
         merged[sid] = {
             "id": sid,
             "name": ui.get("name") or str(sid),
             "rarity": int(rarity or 0),
-            "base_cost": int(ui.get("base_cost") or 0),
-            "icon_id": _parse_icon_id(ui.get("icon")),
+            "base_cost": _parse_non_negative_int(ui.get("base_cost")),
+            "evolves_from": _parse_positive_int(ui.get("evolves_from")),
+            "icon": icon,
+            "icon_id": _parse_icon_id(icon),
+            "unique": _is_unique_metadata(ui),
+            "inherited": _is_truthy_flag(ui.get("inherited")),
             "is_debuff": _is_debuff_simulator_skill(sim) if sim else False,
         }
     return merged
@@ -201,20 +254,182 @@ def is_debuffer_runner(runner: dict, score: int, skills_map: dict[int, dict]) ->
     )
 
 
+def _is_evo_skill(skill: dict | None, sid: int) -> bool:
+    if not skill:
+        return False
+    return int(skill.get("rarity") or 0) == EVO_SKILL_RARITY or sid >= CHARACTER_EVO_ID_FROM
+
+
+def _is_unique_skill(skill: dict | None, sid: int) -> bool:
+    if not skill or _is_evo_skill(skill, sid):
+        return False
+    rarity = int(skill.get("rarity") or 0)
+    return bool(skill.get("unique")) or rarity in (4, 5)
+
+
+def _is_negative_skill(skill: dict) -> bool:
+    icon = skill.get("icon")
+    return isinstance(icon, str) and bool(NEGATIVE_ICON_RE.search(icon))
+
+
+def _group_skills(group_id: int, skills_map: dict[int, dict]) -> list[tuple[int, dict]]:
+    first = group_id * 10
+    return [(first + digit, skills_map[first + digit]) for digit in range(10) if (first + digit) in skills_map]
+
+
+def _group_rank(sid: int, skill: dict, group: list[tuple[int, dict]]) -> int | None:
+    if (
+        _is_evo_skill(skill, sid)
+        or bool(skill.get("unique"))
+        or bool(skill.get("inherited"))
+        or (INHERITED_UNIQUE_FROM <= sid < INHERITED_UNIQUE_TO)
+    ):
+        return None
+    rarity = int(skill.get("rarity") or 0)
+    if rarity == 2:
+        return 3
+    if rarity != 1:
+        return None
+    if _is_negative_skill(skill):
+        return -1
+
+    name = str(skill.get("name") or "").rstrip()
+    if name.endswith("◎"):
+        return 2
+    if name.endswith("○"):
+        return 1
+    if name.endswith("×"):
+        return -1
+
+    whites = [
+        (other_id, other)
+        for other_id, other in group
+        if other_id != sid and int(other.get("rarity") or 0) == 1 and not _is_negative_skill(other)
+    ]
+    if any(str(other.get("name") or "").rstrip().endswith(("○", "◎")) for _, other in whites):
+        return -1
+    if skill.get("base_cost") is None and any(other.get("base_cost") is not None for _, other in whites):
+        return -1
+    if any(
+        other_id < sid
+        and not str(other.get("name") or "").rstrip().endswith(("○", "◎", "×"))
+        and (other.get("base_cost") is not None or skill.get("base_cost") is None)
+        for other_id, other in whites
+    ):
+        return -1
+    return 1
+
+
+def _upgraded_skill(sid: int, skill: dict, skills_map: dict[int, dict]) -> tuple[int, dict] | None:
+    if _is_evo_skill(skill, sid):
+        base_id = _parse_positive_int(skill.get("evolves_from"))
+        if base_id is None:
+            return None
+        base = skills_map.get(base_id)
+        return (base_id, base) if base is not None else None
+
+    group = _group_skills(sid // 10, skills_map)
+    rank = _group_rank(sid, skill, group)
+    if rank is None:
+        return None
+
+    lower: tuple[int, dict] | None = None
+    lower_rank = 0
+    for other_id, other in group:
+        other_rank = None if other_id == sid else _group_rank(other_id, other, group)
+        if other_rank is None or other_rank <= 0 or other_rank >= rank:
+            continue
+        if other_rank > lower_rank:
+            lower = (other_id, other)
+            lower_rank = other_rank
+    return lower
+
+
+def _resolve_skill(sid: int, skills_map: dict[int, dict]) -> tuple[int, dict | None, bool]:
+    direct = skills_map.get(sid)
+    if direct is not None:
+        inherited = bool(direct.get("inherited")) or (INHERITED_UNIQUE_FROM <= sid < INHERITED_UNIQUE_TO)
+        return sid, direct, inherited
+
+    if INHERITED_UNIQUE_FROM <= sid < INHERITED_UNIQUE_TO:
+        rest = str(sid)[1:]
+        for prefix in ("1", "2", "3"):
+            candidate_id = int(prefix + rest)
+            candidate = skills_map.get(candidate_id)
+            if candidate is not None:
+                return candidate_id, candidate, True
+        return sid, None, True
+
+    return sid, None, False
+
+
 def skill_points_cost(skill_ids: list[int], skills_map: dict[int, dict]) -> int:
-    total = 0
-    for sid in skill_ids:
-        skill = skills_map.get(sid, {})
-        upgrade = 0
-        last = sid % 10
-        rarity = skill.get("rarity", 0)
-        if rarity == 2:
-            paired = sid + 1 if last == 1 else sid - 1
-            upgrade = skills_map.get(paired, {}).get("base_cost", 0)
-        elif rarity == 1 and last == 1 and skills_map.get(sid + 1, {}).get("rarity") == 1:
-            upgrade = skills_map.get(sid + 1, {}).get("base_cost", 0)
-        total += skill.get("base_cost", 0) + upgrade
-    return total
+    """Base effective SP purchase cost across learned skills and prerequisite chains."""
+    costs: dict[int, int] = {}
+    for raw_sid in skill_ids:
+        sid = int(raw_sid)
+        resolved_id, skill, inherited = _resolve_skill(sid, skills_map)
+        if inherited or _is_unique_skill(skill, resolved_id):
+            if inherited:
+                key = int("9" + str(resolved_id)[1:]) if resolved_id >= 100_000 else sid
+                costs[key] = INHERITED_UNIQUE_BASE_COST
+            continue
+        if skill is None:
+            continue
+
+        current_id = resolved_id
+        current: dict | None = skill
+        if (
+            _is_evo_skill(current, current_id)
+            and current.get("base_cost") is None
+            and current.get("evolves_from") is not None
+        ):
+            evo_base_id = _parse_positive_int(current.get("evolves_from"))
+            if evo_base_id is None:
+                continue
+            current_id = evo_base_id
+            current = skills_map.get(evo_base_id)
+
+        visited: set[int] = set()
+        while current is not None and current_id not in visited:
+            visited.add(current_id)
+            if current_id in costs:
+                break
+            base_cost = _parse_non_negative_int(current.get("base_cost"))
+            if base_cost is not None:
+                costs[current_id] = base_cost
+            nxt = _upgraded_skill(current_id, current, skills_map)
+            if nxt is None:
+                break
+            current_id, current = nxt
+
+    return sum(costs.values())
+
+
+def public_data_skill_ids(public_data: dict) -> list[int] | None:
+    """Extract learned skill IDs from a build public_data dict, or None when skills are absent."""
+    raw_skills = public_data.get("skills")
+    if not isinstance(raw_skills, list):
+        return None
+    ids: list[int] = []
+    for item in raw_skills:
+        if isinstance(item, (list, tuple)) and item:
+            sid = _parse_positive_int(item[0])
+        elif isinstance(item, dict):
+            sid = _parse_positive_int(item.get("skill_id") or item.get("skillId"))
+        else:
+            sid = _parse_positive_int(item)
+        if sid is not None:
+            ids.append(sid)
+    return ids
+
+
+def recompute_public_data_skill_points(public_data: dict, skills_map: dict[int, dict]) -> int | None:
+    """Recompute Effective SP from public_data['skills'] when learned skills are present."""
+    ids = public_data_skill_ids(public_data)
+    if ids is None:
+        return None
+    return skill_points_cost(ids, skills_map)
 
 
 def load_cards_and_charas(bundle_dir: str | pathlib.Path | None = None) -> tuple[dict[int, dict], list[int], list[int]]:

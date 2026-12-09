@@ -100,6 +100,9 @@ case "$MODE" in
     backfill-snapshot-owners)
         run_interruptible python -u -m cm_daily.backfill_snapshot_owners
         ;;
+    backfill-skill-points)
+        run_interruptible python -u -m cm_daily.backfill_skill_points
+        ;;
     retire-catalogues)
         run_interruptible python -u -m cm_daily.catalogue_retention --apply
         ;;

@@ -20,7 +20,7 @@ from engine_provenance import check_engine_compatibility as _check_engine_compat
 from artifact_lifecycle import local_result_status,retire_verified_transport,publication_checkpoint,retire_consumed_screening,selection_checkpoint,retire_selected_screening
 from catalogue_retention import retire_catalogues
 from lobby_ingest import ingest_campaign, postgres_lobby_tables_available, stream_postgres_captures
-from resources import fetch_and_freeze, verify_resource_bundle
+from resources import fetch_and_freeze, load_skills, recompute_public_data_skill_points, verify_resource_bundle
 from storagebox import get_storagebox
 from r2_publish import publish_snapshot_assets, publish_usage_and_activate_manifest
 
@@ -722,8 +722,13 @@ def mark_new_teams(cursor,sid,priors):
  assert cursor.rowcount==len(new_ids),'New-team snapshot rows were not marked exactly once'
  return len(new_ids)
 
-def copy_historical_builds(cursor,sid,campaign,candidates_from,candidates_where):
+def _load_optional_skills_map():
+ if not (os.environ.get('CM_RESOURCES_DIR') or os.environ.get('SIMDATA_RESOURCES_DIR')):return None
+ return load_skills()
+
+def copy_historical_builds(cursor,sid,campaign,candidates_from,candidates_where,skills_map=None):
  """Avoid sorting/deduplicating every historical JSON payload in PostgreSQL temp files."""
+ if skills_map is None:skills_map=_load_optional_skills_map()
  seen=set();total=0
  with cursor.connection.cursor(name='cm_history_builds_'+secrets.token_hex(4)) as stream:
   stream.itersize=100
@@ -739,6 +744,9 @@ def copy_historical_builds(cursor,sid,campaign,candidates_from,candidates_where)
      inp=build.get('input') or {}
      if public_data.get('fans') is None and type(inp.get('fanCount')) is int and inp['fanCount']>=0:public_data['fans']=inp['fanCount']
      if public_data.get('wins') is None and type(inp.get('singleModeWinCount')) is int and inp['singleModeWinCount']>=0:public_data['wins']=inp['singleModeWinCount']
+     if skills_map is not None:
+      sp=recompute_public_data_skill_points(public_data,skills_map)
+      if sp is not None:public_data['skillPoints']=sp
      rows.append((sid,bid,Json(build['input']),build['popularityScore'],build['cardId'],build['charaId'],
       build['runningStyle'],build['displayName'],Json(public_data)))
    if rows:
