@@ -13,7 +13,7 @@ def fake_interval(wins, exposures):
     return [int(wins.sum()), int(exposures.sum())]
 
 
-def build(owner_ids, team_decks, member_wins=None, counts=None, styles=None, member_top3=None):
+def build(owner_ids, team_decks, member_wins=None, counts=None, styles=None, member_top3=None, scores=None):
     teams = len(owner_ids)
     if styles is None:
         styles = [[1, 2, 3]] * teams
@@ -21,7 +21,10 @@ def build(owner_ids, team_decks, member_wins=None, counts=None, styles=None, mem
         counts = np.full((1, teams), 10, dtype=np.uint16)
     if member_wins is None:
         member_wins = np.zeros((counts.shape[0], teams, 3), dtype=np.uint16)
+    if scores is None:
+        scores = [[0, 0, 0]] * teams
     return support_card_usage(np.array(owner_ids, dtype=np.int32), team_decks, np.array(styles, dtype=np.int8),
+                              np.array(scores, dtype=np.int64),
                               member_wins, counts, fake_interval, member_top3)
 
 
@@ -160,6 +163,39 @@ class SupportCardUsageTests(unittest.TestCase):
         self.assertEqual((card['individualWins'], card['teamWins']), (7, 8))
         self.assertEqual((card['styles']['2']['individualWins'], card['styles']['2']['runnerExposures']), (5, 10))
         self.assertEqual(card['styles']['2']['teamWins'], 8)
+
+    def test_top_scorers_are_top_tenth_of_scored_runners_with_a_deck(self):
+        # 10 eligible runners (deck + known score); the 30000 runner has no deck, unknown scores (0) never count.
+        scores = [[20000 + 100 * t, 0, 30000 if t == 0 else 0] for t in range(10)]
+        decks = [[[(30001, 4)], [(30001, 4)], []] for _ in range(10)]
+        styles = [[1, 2, 3]] * 10
+        usage = build(list(range(10)), decks, styles=styles, scores=scores)
+        self.assertEqual(usage['topScorers']['minScore'], 20900)
+        self.assertEqual(usage['totals']['topScorers'], 1)
+        self.assertEqual(usage['totals']['scoredRunners'], 11)
+        self.assertEqual(usage['styleTotals']['3']['scoredRunners'], 1)
+        card = by_id(usage)[30001]
+        self.assertEqual((card['topScorers'], card['scoredRunners'], card['scoreSum']), (1, 10, sum(range(20000, 21000, 100))))
+        self.assertEqual(card['styles']['1']['topScorers'], 1)
+        self.assertEqual((card['styles']['2']['scoredRunners'], card['styles']['2']['scoreSum']), (0, 0))
+
+    def test_no_known_scores_means_no_top_scorers(self):
+        usage = build([0], [[[(30001, 4)], [], []]])
+        self.assertIsNone(usage['topScorers']['minScore'])
+        self.assertEqual(by_id(usage)[30001]['topScorers'], 0)
+
+    def test_debuffers_are_left_out_of_rank_score_stats(self):
+        # The 99999 debuffer would top every ranking; it must not enter the set, counts or sums.
+        scores = [[20000 + 100 * t, 0, 99999] for t in range(10)]
+        decks = [[[(30001, 4)], [], [(30001, 4)]] for _ in range(10)]
+        usage = build(list(range(10)), decks, styles=[[1, 2, 6]] * 10, scores=scores)
+        self.assertEqual(usage['topScorers']['minScore'], 20900)
+        self.assertEqual((usage['totals']['topScorers'], usage['totals']['scoredRunners']), (1, 10))
+        self.assertEqual((usage['styleTotals']['6']['topScorers'], usage['styleTotals']['6']['scoredRunners']), (0, 0))
+        card = by_id(usage)[30001]
+        self.assertEqual((card['topScorers'], card['scoredRunners'], card['scoreSum']), (1, 10, sum(range(20000, 21000, 100))))
+        debuffers = card['styles']['6']
+        self.assertEqual((debuffers['runners'], debuffers['topScorers'], debuffers['scoredRunners'], debuffers['scoreSum']), (10, 0, 0, 0))
 
 
 if __name__ == '__main__':

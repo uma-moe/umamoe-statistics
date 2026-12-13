@@ -91,6 +91,7 @@ builds = []
 build_map = {}
 cards = {}
 team_decks = []  # per team, per member: the real source deck as (support_card_id, limit_break)
+team_scores = []  # per team, per member: source rank score, 0 when unknown
 collected = []
 OUT.mkdir(parents=True,exist_ok=True)
 private_path=OUT/'snapshot-inputs.private.sqlite'
@@ -124,6 +125,7 @@ for ti,(team_id,owner) in enumerate(rows):
     collected.append(source_record.get('collectedAt') or source_record.get('filename',''))
     team_members = []
     team_decks.append([[(d['support_card_id'],d.get('limit_break_count',0)) for d in source[j]['deck']] for j in range(len(runners))])
+    team_scores.append([int(source[j].get('score') or 0) for j in range(len(runners))])
     for j,r in enumerate(runners):
         s = source[j]
         card = s['card']; character = card//100
@@ -287,7 +289,7 @@ snapshot={'schemaVersion':1,'snapshotId':sid,'cmId':os.environ.get('SIMDATA_CM_I
     'engineSha256':'','engineIdentitySha256':hashlib.sha256((status['binary']+'\n'+status['resources']).encode()).hexdigest(),
     'engineProvenance':{'binary':status['binary'],'resources':status['resources']},'meta':meta,
     'supportCardUsage':{'schemaVersion':SUPPORT_CARD_USAGE_SCHEMA}}
-support_cards=support_card_usage(owner_ids,team_decks,team_styles,member_wins,counts,interval,member_top3)
+support_cards=support_card_usage(owner_ids,team_decks,team_styles,np.array(team_scores,dtype=np.int64),member_wins,counts,interval,member_top3)
 assert support_cards['totals']['teams']==team_count and all(sum(c['limitBreaks'])==c['runners'] for c in support_cards['cards'])
 assert all(c['runnerExposures']<=R*9 and c['individualWins']<=c['runnerTop3']<=R*3 for c in support_cards['cards'])
 assert int(member_top3.sum(dtype=np.int64))==R*3

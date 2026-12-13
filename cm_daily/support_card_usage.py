@@ -13,6 +13,9 @@ import numpy as np
 
 SCHEMA_VERSION = 1
 TOP_TEAM_FRACTION = 0.1
+TOP_SCORER_FRACTION = 0.1
+DEBUFFER_STYLE = 6
+"""Debuffers build for blocking, not rank score, so they stay out of every rank-score stat."""
 MAX_LIMIT_BREAK = 4
 # Same Wilson z as /team-distribution (src/simdata/filter.rs), so "top teams" match its topDecile.
 WILSON_Z = 1.959963984540054
@@ -30,6 +33,11 @@ class CarrierStats(TypedDict):
     runners: int
     limitBreaks: list[int]
     topOwners: int
+    topScorers: int
+    """Carrying runners in the global top-scorer set."""
+    scoredRunners: int
+    """Carrying non-debuffer runners with a known rank score; scoreSum is the sum of those scores."""
+    scoreSum: int
     runnerExposures: int
     individualWins: int
     individualCI: list[float]
@@ -54,11 +62,14 @@ class SupportCardTotals(TypedDict):
     runnersWithDeck: int
     topTeams: int
     topOwners: int
+    topScorers: int
+    scoredRunners: int
 
 
 class SupportCardUsage(TypedDict):
     schemaVersion: int
     topTeams: dict[str, str | float]
+    topScorers: dict[str, str | float | None]
     totals: SupportCardTotals
     styleTotals: dict[str, SupportCardTotals]
     cards: list[SupportCardRow]
@@ -90,10 +101,21 @@ Carrier = tuple[int, int, int]
 """(team index, member index, limit break) of one runner carrying a card."""
 
 
+def top_scorer_mask(scores: np.ndarray, eligible: np.ndarray) -> np.ndarray:
+    """Top ceil(10%) of eligible runners by rank score, ties broken by team then member order."""
+    flat = np.flatnonzero(eligible.ravel())
+    k = math.ceil(len(flat) * TOP_SCORER_FRACTION)
+    order = flat[np.lexsort((flat, -scores.ravel()[flat]))]
+    mask = np.zeros(scores.size, dtype=bool)
+    mask[order[:k]] = True
+    return mask.reshape(scores.shape)
+
+
 def support_card_usage(
     owner_ids: np.ndarray,
     team_decks: Sequence[Sequence[Deck]],
     team_styles: np.ndarray,
+    member_scores: np.ndarray,
     member_wins: np.ndarray,
     counts: np.ndarray,
     interval: Interval,
@@ -105,16 +127,17 @@ def support_card_usage(
     team_decks:  per team, per member, the runner's real source deck. This is not the deduplicated
                  build: two runners that differ only in deck both count.
     team_styles: (T, 3) analysis style per member (1..6, as summary pairs).
+    member_scores: (T, 3) rank score per member; 0 means unknown. Debuffers (style 6) are never scored.
     member_wins: (B, T, 3) wins per block, team and member.
     counts:      (B, T) team exposures per block.
     member_top3: (B, T, 3) places 1-3 per block, team and member; None when placements are unknown,
                  which leaves the runnerTop3 fields out.
     Rates are summed wins / summed exposures, never averages of per-team rates. Team stats count each
     carrying team once, like `team` in summary pairs; individual stats only count the carrying runners.
-    Top teams are one global set; style splits never re-rank them.
+    Top teams and top scorers are global sets; style splits never re-rank them.
     """
     team_count = len(owner_ids)
-    assert len(team_decks) == team_count and team_styles.shape == (team_count, 3)
+    assert len(team_decks) == team_count and team_styles.shape == member_scores.shape == (team_count, 3)
     assert member_wins.shape[1:] == (team_count, 3) and counts.shape[1] == team_count
     assert member_top3 is None or member_top3.shape == member_wins.shape
 
@@ -137,6 +160,9 @@ def support_card_usage(
                 seen.add(card)
                 carriers.setdefault(card, []).append((ti, mi, lb))
 
+    scored = (member_scores > 0) & (team_styles != DEBUFFER_STYLE)
+    top_scorer = top_scorer_mask(member_scores, has_deck & scored)
+
     def totals(runner_mask: np.ndarray) -> SupportCardTotals:
         """Base counts over the runners in runner_mask (T, 3) and the teams holding them."""
         teams = runner_mask.any(axis=1)
@@ -147,6 +173,8 @@ def support_card_usage(
             'runnersWithDeck': int((runner_mask & has_deck).sum()),
             'topTeams': int((teams & top).sum()),
             'topOwners': len(set(owner_ids[teams & top].tolist())),
+            'topScorers': int((runner_mask & top_scorer).sum()),
+            'scoredRunners': int((runner_mask & scored).sum()),
         }
 
     def carrier_stats(entries: Sequence[Carrier]) -> CarrierStats:
@@ -167,6 +195,9 @@ def support_card_usage(
             'teams': len(teams),
             'runners': len(entries),
             'limitBreaks': limit_breaks,
+            'topScorers': sum(bool(top_scorer[ti, mi]) for ti, mi, _ in entries),
+            'scoredRunners': sum(bool(scored[ti, mi]) for ti, mi, _ in entries),
+            'scoreSum': sum(int(member_scores[ti, mi]) for ti, mi, _ in entries if scored[ti, mi]),
             'topOwners': len(set(owner_ids[teams[top[teams]]].tolist())),
             'runnerExposures': int(exposures_by_block.sum()),
             'individualWins': int(wins_by_block.sum()),
@@ -198,6 +229,11 @@ def support_card_usage(
         'topTeams': {
             'fraction': TOP_TEAM_FRACTION,
             'definition': 'Top 10% of evaluated teams by Wilson 95% lower bound of team win rate',
+        },
+        'topScorers': {
+            'fraction': TOP_SCORER_FRACTION,
+            'minScore': int(member_scores[top_scorer].min()) if top_scorer.any() else None,
+            'definition': 'Top 10% of non-debuffer runners with a deck and a known rank score, by rank score',
         },
         'totals': totals(np.ones((team_count, 3), dtype=bool)),
         'styleTotals': {str(int(style)): totals(team_styles == style) for style in np.unique(team_styles)},
