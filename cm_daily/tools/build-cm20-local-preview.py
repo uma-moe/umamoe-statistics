@@ -283,7 +283,7 @@ snapshot={'schemaVersion':1,'snapshotId':sid,'cmId':os.environ.get('SIMDATA_CM_I
     'engineSha256':'','engineIdentitySha256':hashlib.sha256((status['binary']+'\n'+status['resources']).encode()).hexdigest(),
     'engineProvenance':{'binary':status['binary'],'resources':status['resources']},'meta':meta,
     'supportCardUsage':{'schemaVersion':SUPPORT_CARD_USAGE_SCHEMA}}
-support_cards=support_card_usage(owner_ids,team_decks,member_wins,counts,interval)
+support_cards=support_card_usage(owner_ids,team_decks,team_styles,member_wins,counts,interval)
 assert support_cards['totals']['teams']==team_count and all(sum(c['limitBreaks'])==c['runners'] for c in support_cards['cards'])
 assert all(c['runnerExposures']<=R*9 and c['individualWins']<=R for c in support_cards['cards'])
 summary={'meta':meta,'cards':cards,'styles':style_rows,'pairs':pairs,'archetypes':arc_rows,'saturation':saturation,

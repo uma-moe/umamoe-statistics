@@ -13,13 +13,16 @@ def fake_interval(wins, exposures):
     return [int(wins.sum()), int(exposures.sum())]
 
 
-def build(owner_ids, team_decks, member_wins=None, counts=None):
+def build(owner_ids, team_decks, member_wins=None, counts=None, styles=None):
     teams = len(owner_ids)
+    if styles is None:
+        styles = [[1, 2, 3]] * teams
     if counts is None:
         counts = np.full((1, teams), 10, dtype=np.uint16)
     if member_wins is None:
         member_wins = np.zeros((counts.shape[0], teams, 3), dtype=np.uint16)
-    return support_card_usage(np.array(owner_ids, dtype=np.int32), team_decks, member_wins, counts, fake_interval)
+    return support_card_usage(np.array(owner_ids, dtype=np.int32), team_decks, np.array(styles, dtype=np.int8),
+                              member_wins, counts, fake_interval)
 
 
 def by_id(usage):
@@ -95,6 +98,40 @@ class SupportCardUsageTests(unittest.TestCase):
         self.assertEqual(usage['totals']['topOwners'], 1)
         self.assertEqual(cards[30001]['topOwners'], 1)
         self.assertEqual(cards[30002]['topOwners'], 0)
+
+    def test_pace_and_late_carriers_in_one_team_count_once_per_style_and_overall(self):
+        counts = np.array([[10, 20]], dtype=np.uint16)
+        member_wins = np.zeros((1, 2, 3), dtype=np.uint16)
+        member_wins[0, 0] = [1, 2, 3]
+        member_wins[0, 1] = [4, 0, 0]
+        decks = [[[], [(30001, 4)], [(30001, 2)]], [[(30001, 0)], [], []]]
+        styles = [[1, 2, 3], [2, 4, 6]]
+        card = by_id(build([0, 1], decks, member_wins, counts, styles))[30001]
+        self.assertEqual((card['teams'], card['runners'], card['teamExposures'], card['teamWins']), (2, 3, 30, 10))
+        self.assertEqual(sorted(card['styles']), ['2', '3'])
+        pace, late = card['styles']['2'], card['styles']['3']
+        self.assertEqual((pace['teams'], pace['runners'], pace['owners']), (2, 2, 2))
+        self.assertEqual((pace['teamExposures'], pace['teamWins'], pace['teamCI']), (30, 10, [10, 30]))
+        self.assertEqual(pace['limitBreaks'], [1, 0, 0, 0, 1])
+        self.assertEqual((late['teams'], late['runners'], late['teamExposures'], late['teamWins']), (1, 1, 10, 6))
+        self.assertEqual(late['limitBreaks'], [0, 0, 1, 0, 0])
+
+    def test_style_totals_use_runners_of_that_style_and_the_global_top_set(self):
+        counts = np.full((1, 10), 100, dtype=np.uint16)
+        member_wins = np.zeros((1, 10, 3), dtype=np.uint16)
+        member_wins[0, 9, 0] = 90  # the single global top team; its only Late runner is member 2
+        styles = [[1, 1, 2]] * 9 + [[2, 2, 3]]
+        decks = [[[(30001, 4)], [], []]] * 10
+        usage = build([0, 0, 1, 2, 3, 4, 5, 6, 7, 8], decks, member_wins, counts, styles)
+        front, pace, late = (usage['styleTotals'][k] for k in ('1', '2', '3'))
+        self.assertEqual(sorted(usage['styleTotals']), ['1', '2', '3'])
+        self.assertEqual((front['teams'], front['owners'], front['runners'], front['runnersWithDeck']), (9, 8, 18, 9))
+        self.assertEqual((front['topTeams'], front['topOwners']), (0, 0))
+        self.assertEqual((pace['teams'], pace['runners'], pace['runnersWithDeck'], pace['topTeams']), (10, 11, 1, 1))
+        self.assertEqual((late['teams'], late['runners'], late['runnersWithDeck'], late['topTeams'], late['topOwners']), (1, 1, 0, 1, 1))
+        card = by_id(usage)[30001]
+        self.assertEqual(card['styles']['2']['topOwners'], 1)
+        self.assertEqual(card['styles']['1']['topOwners'], 0)
 
 
 if __name__ == '__main__':
