@@ -17,6 +17,7 @@ from resources import (
     load_skills,
     skill_points_cost,
 )
+from support_card_usage import SCHEMA_VERSION as SUPPORT_CARD_USAGE_SCHEMA, support_card_usage
 
 ROOT = Path(os.environ.get('CM20_RESULT_ROOT','tmp/cm20-publication-10m-20260916'))
 OUT = Path(os.environ.get('CM20_OUTPUT_ROOT','tmp/cm20-local-preview'))
@@ -89,6 +90,7 @@ members = []
 builds = []
 build_map = {}
 cards = {}
+team_decks = []  # per team, per member: the real source deck as (support_card_id, limit_break)
 collected = []
 OUT.mkdir(parents=True,exist_ok=True)
 private_path=OUT/'snapshot-inputs.private.sqlite'
@@ -121,6 +123,7 @@ for ti,(team_id,owner) in enumerate(rows):
     source = source_record['members']
     collected.append(source_record.get('collectedAt') or source_record.get('filename',''))
     team_members = []
+    team_decks.append([[(d['support_card_id'],d.get('limit_break_count',0)) for d in source[j]['deck']] for j in range(len(runners))])
     for j,r in enumerate(runners):
         s = source[j]
         card = s['card']; character = card//100
@@ -278,7 +281,11 @@ def format_race_count(races):
 snapshot={'schemaVersion':1,'snapshotId':sid,'cmId':os.environ.get('SIMDATA_CM_ID','cm20'),'raceInstanceId':manifest['setup']['race_instance_id'],'startTimeType':manifest['setup']['start_time_type'],
     'label':os.environ.get('CM20_SNAPSHOT_LABEL',f'CM20 · Local preview · {format_race_count(R)}'),'sourceSha256':status['result_sha256'],
     'engineSha256':'','engineIdentitySha256':hashlib.sha256((status['binary']+'\n'+status['resources']).encode()).hexdigest(),
-    'engineProvenance':{'binary':status['binary'],'resources':status['resources']},'meta':meta}
+    'engineProvenance':{'binary':status['binary'],'resources':status['resources']},'meta':meta,
+    'supportCardUsage':{'schemaVersion':SUPPORT_CARD_USAGE_SCHEMA}}
+support_cards=support_card_usage(owner_ids,team_decks,member_wins,counts,interval)
+assert support_cards['totals']['teams']==team_count and all(sum(c['limitBreaks'])==c['runners'] for c in support_cards['cards'])
+assert all(c['runnerExposures']<=R*9 and c['individualWins']<=R for c in support_cards['cards'])
 summary={'meta':meta,'cards':cards,'styles':style_rows,'pairs':pairs,'archetypes':arc_rows,'saturation':saturation,
     'fieldSaturation':cross,'rooms':{'rows':rooms,'average':(field_sum/R).tolist(),'noDisplayedFront':no_front/R},
     'storage':{'performerIndex':'performers.json.gz','teamShards':True}}
@@ -293,6 +300,7 @@ compact={'format':3,'builds':[[b[k] for k in ['card','chara','style','racingStyl
     'teamIds':public_ids,'teams':[[int(owner_ids[i]),*map(int,members[i]),int(n[i]),*map(int,mw[i])] for i in range(team_count)]}
 write('performers.json.gz',compact)
 write('summary.json',summary)
+write('support-cards.json',support_cards)
 write('snapshot.json',snapshot)
 coverage=collections.Counter((int(owner_ids[i]),*sorted(builds[b]['card']*10+builds[b]['style'] for b in members[i])) for i in range(team_count))
 write('coverage.json',{'signatures':[[*key,count] for key,count in sorted(coverage.items())]})
@@ -317,7 +325,7 @@ private_db.execute('CREATE TABLE metadata(key TEXT PRIMARY KEY,value_json TEXT N
 private_db.execute('INSERT INTO metadata VALUES(?,?)',('snapshot',json.dumps({'snapshotId':sid,'setup':manifest['setup'],'courseId':manifest.get('courseId',10506)},separators=(',',':'))))
 private_db.commit();private_db.execute('PRAGMA optimize');private_db.close()
 (OUT/'manifest.json').write_text(json.dumps({'schemaVersion':1,'snapshots':[snapshot]},indent=2)+'\n')
-report={'snapshotId':sid,'races':R,'players':player_count,'teams':team_count,'builds':len(builds),'pairs':len(pairs),
+report={'snapshotId':sid,'races':R,'players':player_count,'teams':team_count,'builds':len(builds),'pairs':len(pairs),'supportCards':len(support_cards['cards']),
     'archetypes':len(arc_rows),'runnerExposures':sum(p['runnerExposures'] for p in pairs),'teamExposures':int(n.sum()),
     'wins':int(w.sum()),'allFinishOrdersValid':True,'ownerQuotasVerified':True,'sourceResultSha256':status['result_sha256'],
     'ciMethod':'envelope of Wilson and normal block-cluster residual interval', 'productionManifestUntouched':True}

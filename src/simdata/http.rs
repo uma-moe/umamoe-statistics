@@ -79,6 +79,10 @@ pub fn buildRouter(state: SimDataAppState) -> Router {
             get(handleFixedAggregate("skill-overview")),
         )
         .route(
+            "/api/simdata/snapshots/{snapshot_id}/support-cards",
+            get(handleFixedAggregate("support-cards")),
+        )
+        .route(
             "/api/simdata/snapshots/{snapshot_id}/skills/details/{skill_id}",
             get(handleSkillDetail),
         )

@@ -631,6 +631,10 @@ def _publish_backfill_to_postgres(
             aggregates.append((sid, f"skill-detail:{skill_id}", Json(payload)))
             details += 1
         assert details == len(overview["allPlayerCounts"]) and details > 0
+    if snapshot.get("supportCardUsage"):
+        support_cards = p.read(folder / "support-cards.json")
+        assert support_cards["snapshotId"] == sid
+        aggregates.append((sid, "support-cards", Json(support_cards)))
 
     card_names = summary["cards"]
     private_path = output_dir / "snapshot-inputs.private.sqlite"
