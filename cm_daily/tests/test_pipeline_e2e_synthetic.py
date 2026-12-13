@@ -328,6 +328,8 @@ class SyntheticPipelineE2ETests(unittest.TestCase):
             for card in support_cards["cards"]:
                 self.assertEqual(sum(card["limitBreaks"]), card["runners"])
                 self.assertLessEqual(card["individualWins"], 30)
+                self.assertLessEqual(card["individualWins"], card["runnerTop3"])
+                self.assertLessEqual(card["runnerTop3"], card["runnerExposures"])
 
             overview = json.loads(
                 gzip.decompress((output_dir / "data" / sid / "skills" / "overview.json.gz").read_bytes())

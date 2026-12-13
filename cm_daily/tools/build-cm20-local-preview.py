@@ -163,6 +163,7 @@ if not B: B = db.execute('SELECT COALESCE(MAX(block_id),-1)+1 FROM matchups').fe
 player_count = manifest['players']
 counts = np.zeros((B,team_count),dtype=np.uint16)
 member_wins = np.zeros((B,team_count,3),dtype=np.uint16)
+member_top3 = np.zeros((B,team_count,3),dtype=np.uint8)  # places 1-3; a team runs at most a few times per block
 cross_wb=np.zeros((6,6,B,10),dtype=np.int32);cross_nb=np.zeros((6,6,B,10),dtype=np.int32);cross_rc=np.zeros((6,6,10),dtype=np.int64)
 room_counts=np.zeros(1_000_000,dtype=np.int64);field_sum=np.zeros(6,dtype=np.int64);no_front=0
 cursor = db.execute('SELECT id,team0,team1,team2,block_id,finishing_order FROM matchups ORDER BY id')
@@ -180,6 +181,8 @@ while chunk := cursor.fetchmany(100_000):
     np.add.at(counts,(np.repeat(block,3),loc.ravel()),1)
     winner = loc[np.arange(len(chunk)),order[:,0]//3]
     np.add.at(member_wins,(block,winner,order[:,0]%3),1)
+    places=order[:,:3].astype(np.int64)
+    np.add.at(member_top3,(np.repeat(block,3),loc[np.arange(len(chunk))[:,None],places//3].ravel(),(places%3).ravel()),1)
     styles = team_styles[loc].reshape(-1,9)
     field=np.stack([(styles==st).sum(axis=1) for st in range(1,7)],axis=1).astype(np.int8)
     winning_style=team_styles[winner,order[:,0]%3]
@@ -198,6 +201,7 @@ while chunk := cursor.fetchmany(100_000):
     if processed%1_000_000==0: print(f'Aggregated {processed:,} races',flush=True)
 db.close()
 assert processed==R
+assert counts.max()<=np.iinfo(member_top3.dtype).max, 'member_top3 would overflow'
 n = counts.sum(axis=0,dtype=np.int64)
 mw = member_wins.sum(axis=0,dtype=np.int64)
 w = mw.sum(axis=1)
@@ -283,9 +287,10 @@ snapshot={'schemaVersion':1,'snapshotId':sid,'cmId':os.environ.get('SIMDATA_CM_I
     'engineSha256':'','engineIdentitySha256':hashlib.sha256((status['binary']+'\n'+status['resources']).encode()).hexdigest(),
     'engineProvenance':{'binary':status['binary'],'resources':status['resources']},'meta':meta,
     'supportCardUsage':{'schemaVersion':SUPPORT_CARD_USAGE_SCHEMA}}
-support_cards=support_card_usage(owner_ids,team_decks,team_styles,member_wins,counts,interval)
+support_cards=support_card_usage(owner_ids,team_decks,team_styles,member_wins,counts,interval,member_top3)
 assert support_cards['totals']['teams']==team_count and all(sum(c['limitBreaks'])==c['runners'] for c in support_cards['cards'])
-assert all(c['runnerExposures']<=R*9 and c['individualWins']<=R for c in support_cards['cards'])
+assert all(c['runnerExposures']<=R*9 and c['individualWins']<=c['runnerTop3']<=R*3 for c in support_cards['cards'])
+assert int(member_top3.sum(dtype=np.int64))==R*3
 summary={'meta':meta,'cards':cards,'styles':style_rows,'pairs':pairs,'archetypes':arc_rows,'saturation':saturation,
     'fieldSaturation':cross,'rooms':{'rows':rooms,'average':(field_sum/R).tolist(),'noDisplayedFront':no_front/R},
     'storage':{'performerIndex':'performers.json.gz','teamShards':True}}

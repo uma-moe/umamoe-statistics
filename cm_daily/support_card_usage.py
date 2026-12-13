@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 import numpy as np
 
@@ -24,12 +24,18 @@ Interval = Callable[[np.ndarray, np.ndarray], list[float]]
 
 
 class CarrierStats(TypedDict):
-    """Usage and team win stats over the runners carrying a card (all of them, or one running style)."""
+    """Usage, runner and team stats over the runners carrying a card (all of them, or one running style)."""
     owners: int
     teams: int
     runners: int
     limitBreaks: list[int]
     topOwners: int
+    runnerExposures: int
+    individualWins: int
+    individualCI: list[float]
+    runnerTop3: NotRequired[int]
+    """Only when placements are known (result.sqlite finishing orders), with runnerTop3CI."""
+    runnerTop3CI: NotRequired[list[float]]
     teamExposures: int
     teamWins: int
     teamCI: list[float]
@@ -37,9 +43,6 @@ class CarrierStats(TypedDict):
 
 class SupportCardRow(CarrierStats):
     id: int
-    runnerExposures: int
-    individualWins: int
-    individualCI: list[float]
     styles: dict[str, CarrierStats]
     """Keyed by analysis style (1..6, as in summary pairs); only styles with carrying runners."""
 
@@ -94,6 +97,7 @@ def support_card_usage(
     member_wins: np.ndarray,
     counts: np.ndarray,
     interval: Interval,
+    member_top3: np.ndarray | None = None,
 ) -> SupportCardUsage:
     """Aggregate deck usage per support card, overall and per running style.
 
@@ -103,6 +107,8 @@ def support_card_usage(
     team_styles: (T, 3) analysis style per member (1..6, as summary pairs).
     member_wins: (B, T, 3) wins per block, team and member.
     counts:      (B, T) team exposures per block.
+    member_top3: (B, T, 3) places 1-3 per block, team and member; None when placements are unknown,
+                 which leaves the runnerTop3 fields out.
     Rates are summed wins / summed exposures, never averages of per-team rates. Team stats count each
     carrying team once, like `team` in summary pairs; individual stats only count the carrying runners.
     Top teams are one global set; style splits never re-rank them.
@@ -110,6 +116,7 @@ def support_card_usage(
     team_count = len(owner_ids)
     assert len(team_decks) == team_count and team_styles.shape == (team_count, 3)
     assert member_wins.shape[1:] == (team_count, 3) and counts.shape[1] == team_count
+    assert member_top3 is None or member_top3.shape == member_wins.shape
 
     team_n = counts.sum(axis=0, dtype=np.int64)
     team_wins = member_wins.sum(axis=(0, 2), dtype=np.int64)
@@ -142,8 +149,8 @@ def support_card_usage(
             'topOwners': len(set(owner_ids[teams & top].tolist())),
         }
 
-    def carrier_stats(entries: Sequence[Carrier]) -> tuple[CarrierStats, np.ndarray, np.ndarray]:
-        """Stats over the given carriers, plus their team indexes and (teams, 3) carrier mask."""
+    def carrier_stats(entries: Sequence[Carrier]) -> CarrierStats:
+        """Stats over the given carriers."""
         teams = np.array(sorted({ti for ti, _, _ in entries}), dtype=np.int64)
         local = {int(t): i for i, t in enumerate(teams)}
         mask = np.zeros((len(teams), 3), dtype=bool)
@@ -151,6 +158,8 @@ def support_card_usage(
         for ti, mi, lb in entries:
             mask[local[ti], mi] = True
             limit_breaks[lb] += 1
+        wins_by_block = (member_wins[:, teams, :] * mask[None]).sum(axis=(1, 2), dtype=np.int64)
+        exposures_by_block = (counts[:, teams].astype(np.int64) * mask.sum(axis=1)[None]).sum(axis=1)
         team_wins_by_block = member_wins[:, teams, :].sum(axis=(1, 2), dtype=np.int64)
         team_exposures_by_block = counts[:, teams].sum(axis=1, dtype=np.int64)
         stats: CarrierStats = {
@@ -159,27 +168,28 @@ def support_card_usage(
             'runners': len(entries),
             'limitBreaks': limit_breaks,
             'topOwners': len(set(owner_ids[teams[top[teams]]].tolist())),
+            'runnerExposures': int(exposures_by_block.sum()),
+            'individualWins': int(wins_by_block.sum()),
+            'individualCI': interval(wins_by_block, exposures_by_block),
             'teamExposures': int(team_exposures_by_block.sum()),
             'teamWins': int(team_wins_by_block.sum()),
             'teamCI': interval(team_wins_by_block, team_exposures_by_block),
         }
-        return stats, teams, mask
+        if member_top3 is not None:
+            top3_by_block = (member_top3[:, teams, :] * mask[None]).sum(axis=(1, 2), dtype=np.int64)
+            stats['runnerTop3'] = int(top3_by_block.sum())
+            stats['runnerTop3CI'] = interval(top3_by_block, exposures_by_block)
+        return stats
 
     cards: list[SupportCardRow] = []
     for card, entries in carriers.items():
-        stats, teams, mask = carrier_stats(entries)
-        wins_by_block = (member_wins[:, teams, :] * mask[None]).sum(axis=(1, 2), dtype=np.int64)
-        exposures_by_block = (counts[:, teams].astype(np.int64) * mask.sum(axis=1)[None]).sum(axis=1)
         by_style: dict[int, list[Carrier]] = {}
         for entry in entries:
             by_style.setdefault(int(team_styles[entry[0], entry[1]]), []).append(entry)
         cards.append({
             'id': int(card),
-            **stats,
-            'runnerExposures': int(exposures_by_block.sum()),
-            'individualWins': int(wins_by_block.sum()),
-            'individualCI': interval(wins_by_block, exposures_by_block),
-            'styles': {str(style): carrier_stats(style_entries)[0] for style, style_entries in sorted(by_style.items())},
+            **carrier_stats(entries),
+            'styles': {str(style): carrier_stats(style_entries) for style, style_entries in sorted(by_style.items())},
         })
     cards.sort(key=lambda c: (-c['owners'], -c['runners'], c['id']))
 

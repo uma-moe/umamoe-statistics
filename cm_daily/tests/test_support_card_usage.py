@@ -13,7 +13,7 @@ def fake_interval(wins, exposures):
     return [int(wins.sum()), int(exposures.sum())]
 
 
-def build(owner_ids, team_decks, member_wins=None, counts=None, styles=None):
+def build(owner_ids, team_decks, member_wins=None, counts=None, styles=None, member_top3=None):
     teams = len(owner_ids)
     if styles is None:
         styles = [[1, 2, 3]] * teams
@@ -22,7 +22,7 @@ def build(owner_ids, team_decks, member_wins=None, counts=None, styles=None):
     if member_wins is None:
         member_wins = np.zeros((counts.shape[0], teams, 3), dtype=np.uint16)
     return support_card_usage(np.array(owner_ids, dtype=np.int32), team_decks, np.array(styles, dtype=np.int8),
-                              member_wins, counts, fake_interval)
+                              member_wins, counts, fake_interval, member_top3)
 
 
 def by_id(usage):
@@ -132,6 +132,34 @@ class SupportCardUsageTests(unittest.TestCase):
         card = by_id(usage)[30001]
         self.assertEqual(card['styles']['2']['topOwners'], 1)
         self.assertEqual(card['styles']['1']['topOwners'], 0)
+
+    def test_top3_counts_carrying_runners_overall_and_per_style(self):
+        counts = np.array([[10, 10], [10, 10]], dtype=np.uint16)
+        member_top3 = np.zeros((2, 2, 3), dtype=np.uint8)
+        member_top3[0, 0] = [4, 3, 9]  # member 2 has no card
+        member_top3[1, 0] = [2, 1, 0]
+        member_top3[0, 1] = [0, 7, 0]
+        decks = [[[(30001, 4)], [(30001, 4)], []], [[], [(30001, 4)], []]]
+        styles = [[1, 2, 3], [4, 2, 6]]
+        card = by_id(build([0, 1], decks, counts=counts, styles=styles, member_top3=member_top3))[30001]
+        self.assertEqual((card['runnerTop3'], card['runnerExposures']), (4 + 3 + 2 + 1 + 7, 60))
+        self.assertEqual(card['runnerTop3CI'], [17, 60])
+        self.assertEqual((card['styles']['1']['runnerTop3'], card['styles']['1']['runnerExposures']), (6, 20))
+        self.assertEqual((card['styles']['2']['runnerTop3'], card['styles']['2']['runnerExposures']), (11, 40))
+
+    def test_top3_fields_are_absent_without_placements(self):
+        card = by_id(build([0], [[[(30001, 4)], [], []]]))[30001]
+        self.assertNotIn('runnerTop3', card)
+        self.assertNotIn('runnerTop3CI', card)
+        self.assertNotIn('runnerTop3', card['styles']['1'])
+
+    def test_style_entries_carry_runner_stats_for_carry_share(self):
+        member_wins = np.zeros((1, 1, 3), dtype=np.uint16)
+        member_wins[0, 0] = [2, 5, 1]
+        card = by_id(build([0], [[[(30001, 4)], [(30001, 4)], []]], member_wins=member_wins))[30001]
+        self.assertEqual((card['individualWins'], card['teamWins']), (7, 8))
+        self.assertEqual((card['styles']['2']['individualWins'], card['styles']['2']['runnerExposures']), (5, 10))
+        self.assertEqual(card['styles']['2']['teamWins'], 8)
 
 
 if __name__ == '__main__':
