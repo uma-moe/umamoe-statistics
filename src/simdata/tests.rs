@@ -315,6 +315,7 @@ async fn routesAllSimDataEndpointsWithoutCollision() {
         "/api/simdata/snapshots/cm19-v2/summary".to_string(),
         "/api/simdata/snapshots/cm19-v2/skill-effects".to_string(),
         "/api/simdata/snapshots/cm19-v2/skills/overview".to_string(),
+        "/api/simdata/snapshots/cm19-v2/support-cards".to_string(),
         "/api/simdata/snapshots/cm19-v2/skills/details/100101".to_string(),
         "/api/simdata/snapshots/cm19-v2/editor-catalog".to_string(),
         "/api/simdata/snapshots/cm19-v2/team-distribution".to_string(),
@@ -360,6 +361,7 @@ async fn routesAllSimDataEndpointsWithoutCollision() {
     assert!(calls.contains(&"aggregate:cm19-v2:summary".to_string()));
     assert!(calls.contains(&"aggregate:cm19-v2:skill-effects".to_string()));
     assert!(calls.contains(&"aggregate:cm19-v2:skill-overview".to_string()));
+    assert!(calls.contains(&"aggregate:cm19-v2:support-cards".to_string()));
     assert!(calls.contains(&"aggregate:cm19-v2:skill-detail:100101".to_string()));
     assert!(calls.contains(&"editor:cm19-v2".to_string()));
     assert!(calls.contains(&"distribution:cm19-v2".to_string()));

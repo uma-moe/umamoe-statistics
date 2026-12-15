@@ -105,7 +105,7 @@ def _make_capture(campaign: str, cfg: dict, owner_viewer_id: int, base_card_idx:
                 "proper_ground_turf": 7,
                 "proper_ground_dirt": 2,
                 "skill_array": [{"skill_id": 20013, "level": 1}, {"skill_id": 20014, "level": 1}],
-                "support_card_list": [],
+                "support_card_list": [{"position": 1, "support_card_id": 30001, "limit_break_count": 4, "exp": 0}] if slot == 0 else [],
                 "succession_chara_array": [],
             }
         )
@@ -314,6 +314,22 @@ class SyntheticPipelineE2ETests(unittest.TestCase):
             snap = manifest["snapshots"][0]
             self.assertEqual(snap["snapshotId"], sid)
             self.assertEqual(snap["skillAnalysis"]["schemaVersion"], 2)
+            self.assertEqual(snap["supportCardUsage"], {"schemaVersion": 1})
+
+            support_cards = json.loads((output_dir / "data" / sid / "support-cards.json").read_text(encoding="utf-8"))
+            self.assertEqual(support_cards["snapshotId"], sid)
+            self.assertEqual(support_cards["totals"]["teams"], 3)
+            self.assertEqual(support_cards["totals"]["runners"], 9)
+            self.assertEqual(support_cards["totals"]["topTeams"], 1)
+            self.assertEqual(support_cards["totals"]["runnersWithDeck"], 3)
+            self.assertEqual([c["id"] for c in support_cards["cards"]], [30001])
+            self.assertEqual(support_cards["cards"][0]["owners"], 3)
+            self.assertEqual(support_cards["cards"][0]["limitBreaks"], [0, 0, 0, 0, 3])
+            for card in support_cards["cards"]:
+                self.assertEqual(sum(card["limitBreaks"]), card["runners"])
+                self.assertLessEqual(card["individualWins"], 30)
+                self.assertLessEqual(card["individualWins"], card["runnerTop3"])
+                self.assertLessEqual(card["runnerTop3"], card["runnerExposures"])
 
             overview = json.loads(
                 gzip.decompress((output_dir / "data" / sid / "skills" / "overview.json.gz").read_bytes())

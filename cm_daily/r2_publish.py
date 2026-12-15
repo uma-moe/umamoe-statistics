@@ -16,6 +16,7 @@ PUBLIC_EXACT_FILES = frozenset(
         "coverage.json",
         "editor-catalog.json",
         "uma-usage.json",
+        "support-cards.json",
         "performers.json.gz",
         "skills/overview.json.gz",
     )

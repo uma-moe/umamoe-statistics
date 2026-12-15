@@ -24,7 +24,7 @@ pub(crate) fn validTeamId(value: &str) -> bool {
 pub(crate) fn validAggregateKey(value: &str) -> bool {
     if matches!(
         value,
-        "summary" | "coverage" | "uma-usage" | "skill-effects" | "skill-overview"
+        "summary" | "coverage" | "uma-usage" | "skill-effects" | "skill-overview" | "support-cards"
     ) {
         return true;
     }

@@ -1,0 +1,3 @@
+[alias]
+# `cargo api` runs the CM SimData API; `cargo watch -x api` restarts it on every save.
+api = "run --bin umamoe-simdata-api"

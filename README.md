@@ -236,6 +236,7 @@ docker compose -f deploy/compose.yaml up -d
   - `GET /api/simdata/snapshots/{snapshotId}/skills/overview`
   - `GET /api/simdata/snapshots/{snapshotId}/skills/details/{skillId}`
   - `GET /api/simdata/snapshots/{snapshotId}/uma-usage`
+  - `GET /api/simdata/snapshots/{snapshotId}/support-cards` (only for snapshots whose manifest entry has `supportCardUsage`)
   - `GET /api/simdata/snapshots/{snapshotId}/characters/{cardId}-{style}`
   - `GET /api/simdata/snapshots/{snapshotId}/editor-catalog`
   - `GET /api/simdata/snapshots/{snapshotId}/teams`

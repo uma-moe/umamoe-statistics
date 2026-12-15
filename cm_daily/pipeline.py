@@ -474,7 +474,7 @@ def freeze(db,date,preview=False,cutoff_override=None,overwrite=False):
    (provenance/'tools').mkdir(exist_ok=True)
    for name in ('build-cm20-screening.mjs','build-cm20-publication.mjs','build-cm20-local-preview.py','finalize-cm20-local-preview.mjs','finalize-simdata-skill-assets.mjs','simdata-skill-build-counts.mjs'):
     shutil.copy2(HERE/name,provenance/'tools'/name)
-   for name in ('resources.py','resources.mjs','adaptive_sampling.py','competitive_reviews.py','engine_provenance.py','artifact_lifecycle.py','catalogue_retention.py'):
+   for name in ('resources.py','resources.mjs','adaptive_sampling.py','competitive_reviews.py','engine_provenance.py','artifact_lifecycle.py','catalogue_retention.py','support_card_usage.py'):
     shutil.copy2(PKG_ROOT/name,provenance/name)
    if usage_required(CAMPAIGN+'-'+date):
     for name in ('player_usage.py','player-usage.sql','all-team-usage.sql'):shutil.copy2(PKG_ROOT/name,provenance/name)
@@ -585,6 +585,9 @@ def _snapshot_aggregates(sid,folder,snapshot):
    assert payload['skillId']==skill_id and payload['snapshotId']==sid
    rows.append((sid,f'skill-detail:{skill_id}',Json(payload)));details+=1
   assert details==len(overview['allPlayerCounts']) and details>0
+ if snapshot.get('supportCardUsage'):
+  payload=read(folder/'support-cards.json');assert payload['snapshotId']==sid
+  rows.append((sid,'support-cards',Json(payload)))
  return rows
 
 def sync_final_benches(cursor,campaign,priors):
