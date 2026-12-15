@@ -71,7 +71,7 @@ def wilson_lower(wins: np.ndarray, n: np.ndarray) -> np.ndarray:
     p = wins / safe
     z2 = WILSON_Z * WILSON_Z
     lower = (p + z2 / (2 * safe) - WILSON_Z * np.sqrt((p * (1 - p) + z2 / (4 * safe)) / safe)) / (1 + z2 / safe)
-    return np.where(n > 0, lower, 0.0)
+    return np.where((n > 0) & (wins > 0), np.maximum(0.0, lower), 0.0)
 
 
 def top_team_mask(team_wins: np.ndarray, team_n: np.ndarray) -> np.ndarray:

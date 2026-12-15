@@ -123,7 +123,7 @@ for ti,(team_id,owner) in enumerate(rows):
     source = source_record['members']
     collected.append(source_record.get('collectedAt') or source_record.get('filename',''))
     team_members = []
-    team_decks.append([[(d['support_card_id'],d.get('limit_break_count',0)) for d in source[j]['deck']] for j in range(len(runners))])
+    team_decks.append([[(d['support_card_id'],d.get('limit_break_count') or 0) for d in source[j]['deck']] for j in range(len(runners))])
     for j,r in enumerate(runners):
         s = source[j]
         card = s['card']; character = card//100
@@ -132,7 +132,7 @@ for ti,(team_id,owner) in enumerate(rows):
         key = hashlib.sha256(json.dumps([card,style,r],sort_keys=True,separators=(',',':')).encode()).digest()
         if key not in build_map:
             bi = len(builds); build_map[key] = bi
-            deck = [{'position':d['position'],'id':d['support_card_id'],'lb':d.get('limit_break_count',0),'exp':d.get('exp',0)} for d in s['deck']]
+            deck = [{'position':d['position'],'id':d['support_card_id'],'lb':d.get('limit_break_count') or 0,'exp':d.get('exp') or 0} for d in s['deck']]
             parents = []
             for p in s['parents']:
                 if p.get('position_id') not in [10,11,12,20,21,22]: continue

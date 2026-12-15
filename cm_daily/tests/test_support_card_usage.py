@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-from support_card_usage import support_card_usage, top_team_mask
+from support_card_usage import support_card_usage, top_team_mask, wilson_lower
 
 
 def fake_interval(wins, exposures):
@@ -78,6 +78,10 @@ class SupportCardUsageTests(unittest.TestCase):
         self.assertEqual(card['teamCI'], [6, 10])
         self.assertEqual(card['runnerExposures'], 20)
         self.assertEqual(card['individualWins'], 5)
+
+    def test_wilson_lower_clamps_zero_win_teams_to_zero(self):
+        bounds = wilson_lower(np.array([0, 0, 0]), np.array([0, 10, 1000]))
+        self.assertTrue(np.array_equal(bounds, np.zeros(3)))
 
     def test_top_teams_are_top_tenth_by_wilson_lower_bound(self):
         # Team 0 has the best raw rate but few races; team 1 has the best lower bound.
