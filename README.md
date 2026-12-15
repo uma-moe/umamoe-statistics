@@ -264,3 +264,11 @@ location /api/simdata/ {
     proxy_read_timeout 30s;
 }
 ```
+
+## Community statistics
+
+The `community-stats` service publishes pull odds, monthly volume and training spark rates to PostgreSQL every five minutes. Run `cargo run --locked --bin umamoe-community-stats -- --once` to seed or verify the snapshots before enabling API reads. Use the same database and search path as the records API. The worker needs SELECT on trainer_gacha_pulls, training_runs, companion_sync_prefs and user_privacy_settings. It creates community_stat_snapshots on first use. Alternatively provision src/community/schema.sql first and grant the worker SELECT, INSERT and UPDATE on the table. Grant the API role SELECT if it differs from honsemoe.
+
+Only groups with at least ten eligible accounts are published. The lifetime and trailing 720-hour comparisons use independent thresholds for each banner and pool. The rolling period uses pull timestamps, including the lower bound. Monthly activity uses UTC. Refreshes replace all three snapshots atomically. Check refreshed_at for pulls-v1, activity-v1 and training-v1 if a refresh fails. The API stops serving snapshots after 15 minutes.
+
+The local integration test uses temporary tables and rolls back its transaction. Set STATISTICS_TEST_DATABASE_URL to a local test database and run `cargo test --locked --bin umamoe-community-stats -- --ignored`.

@@ -19,6 +19,7 @@ on:
         options:
           - all
           - simdata-api
+          - community-stats
           - team-stadium-stats
           - cm-daily
           - both
@@ -228,6 +229,7 @@ jobs:
           set -euo pipefail
           docker run --rm --entrypoint umamoe-statistics-generator "${{ steps.meta.outputs.stats_image }}" --help >/dev/null
           docker run --rm --entrypoint umamoe-simdata-api "${{ steps.meta.outputs.stats_image }}" --help >/dev/null
+          docker run --rm --entrypoint umamoe-community-stats "${{ steps.meta.outputs.stats_image }}" --help >/dev/null
           docker run --rm --entrypoint "" "${{ steps.meta.outputs.cm_image }}" sh -c \
             "python -m unittest discover -s /app/cm_daily/tests -p 'test_*.py' -v && node --test /app/cm_daily/tests/simdata-skill-build-counts.test.mjs"
 
@@ -431,12 +433,12 @@ jobs:
 
           case "$DEPLOY_SERVICES" in
             all)
-              services=(team-stadium-stats cm-daily simdata-api)
+              services=(team-stadium-stats cm-daily simdata-api community-stats)
               ;;
             both)
               services=(team-stadium-stats cm-daily)
               ;;
-            team-stadium-stats|cm-daily|simdata-api)
+            team-stadium-stats|cm-daily|simdata-api|community-stats)
               services=("$DEPLOY_SERVICES")
               ;;
             *)
