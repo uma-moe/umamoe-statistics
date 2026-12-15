@@ -103,6 +103,9 @@ case "$MODE" in
     backfill-skill-points)
         run_interruptible python -u -m cm_daily.backfill_skill_points
         ;;
+    backfill-support-card-usage)
+        run_interruptible python -u -m cm_daily.backfill_support_card_usage
+        ;;
     retire-catalogues)
         run_interruptible python -u -m cm_daily.catalogue_retention --apply
         ;;
