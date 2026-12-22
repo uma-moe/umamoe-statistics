@@ -90,9 +90,7 @@ concurrency:
 jobs:
   verify:
     name: Verify Rust And CM Analytics
-    # Everything runs on our own server. Only pull requests from forks build on GitHub, because the server
-    # must not run code from strangers. The server also enforces this itself.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.BUILD_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -102,16 +100,10 @@ jobs:
         with:
           components: rustfmt
 
-      # Every job starts in an empty directory, so our own server keeps compiled code outside of it.
-      - name: Keep compiled code
-        if: runner.environment == 'self-hosted'
-        run: echo "CARGO_TARGET_DIR=$HOME/target/umamoe-statistics" >> "$GITHUB_ENV"
-
       - name: Set up Python
-        uses: astral-sh/setup-uv@v6
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          activate-environment: true
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -119,7 +111,7 @@ jobs:
           node-version: "24"
 
       - name: Install Python dependencies
-        run: uv pip install -r cm_daily/requirements.txt
+        run: pip install --no-cache-dir -r cm_daily/requirements.txt
 
       - name: Run Rust formatting and tests
         run: |
@@ -137,6 +129,8 @@ jobs:
   build:
     name: Build Analytics Images
     needs: verify
+    # Builds run on our own server. Pull requests from forks build on GitHub, because the server must not
+    # run code from strangers. The server also enforces this itself.
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.BUILD_RUNNER || 'ubuntu-latest' }}
     outputs:
       archive_name: ${{ steps.meta.outputs.archive_name }}
@@ -264,7 +258,7 @@ jobs:
     name: Deploy Analytics Stack
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && needs.build.outputs.deploy_services != 'none'
     needs: build
-    runs-on: ${{ vars.DEPLOY_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     environment: production
 
     steps:
