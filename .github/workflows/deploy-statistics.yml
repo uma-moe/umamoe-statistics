@@ -90,7 +90,9 @@ concurrency:
 jobs:
   verify:
     name: Verify Rust And CM Analytics
-    runs-on: ubuntu-latest
+    # Builds run on our own server. Pull requests from forks build on GitHub, because the server must not
+    # run code from strangers. The server also enforces this itself.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.BUILD_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -100,10 +102,16 @@ jobs:
         with:
           components: rustfmt
 
+      # Every job starts in an empty directory, so our own server keeps compiled code outside of it.
+      - name: Keep compiled code
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=$HOME/target/umamoe-statistics" >> "$GITHUB_ENV"
+
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
+          activate-environment: true
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -111,7 +119,7 @@ jobs:
           node-version: "24"
 
       - name: Install Python dependencies
-        run: pip install --no-cache-dir -r cm_daily/requirements.txt
+        run: uv pip install -r cm_daily/requirements.txt
 
       - name: Run Rust formatting and tests
         run: |
@@ -128,8 +136,9 @@ jobs:
 
   build:
     name: Build Analytics Images
-    needs: verify
-    runs-on: ubuntu-latest
+    # Builds run on our own server. Pull requests from forks build on GitHub, because the server must not
+    # run code from strangers. The server also enforces this itself.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.BUILD_RUNNER || 'ubuntu-latest' }}
     outputs:
       archive_name: ${{ steps.meta.outputs.archive_name }}
       stats_image: ${{ steps.meta.outputs.stats_image }}
@@ -197,7 +206,9 @@ jobs:
             echo "archive_name=$archive_name"
           } >> "$GITHUB_OUTPUT"
 
+      # Our own server builds with its Docker directly and keeps the build cache on disk.
       - name: Set up Docker Buildx
+        if: runner.environment == 'github-hosted'
         uses: docker/setup-buildx-action@v3
 
       - name: Build Team Stadium statistics image
@@ -209,8 +220,8 @@ jobs:
           pull: true
           load: true
           tags: ${{ steps.meta.outputs.stats_image }}
-          cache-from: type=gha,scope=statistics-container
-          cache-to: type=gha,mode=max,scope=statistics-container
+          cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha,scope=statistics-container' || '' }}
+          cache-to: ${{ runner.environment == 'github-hosted' && 'type=gha,mode=max,scope=statistics-container' || '' }}
 
       - name: Build CM daily pipeline image
         uses: docker/build-push-action@v6
@@ -221,8 +232,8 @@ jobs:
           pull: true
           load: true
           tags: ${{ steps.meta.outputs.cm_image }}
-          cache-from: type=gha,scope=cm-daily-container
-          cache-to: type=gha,mode=max,scope=cm-daily-container
+          cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha,scope=cm-daily-container' || '' }}
+          cache-to: ${{ runner.environment == 'github-hosted' && 'type=gha,mode=max,scope=cm-daily-container' || '' }}
 
       - name: Smoke-test built container images
         shell: bash
@@ -240,19 +251,20 @@ jobs:
         run: |
           set -euo pipefail
           docker save "${{ steps.meta.outputs.stats_image }}" "${{ steps.meta.outputs.cm_image }}" \
-            | gzip -1 > "${{ runner.temp }}/${{ steps.meta.outputs.archive_name }}"
+            | gzip -1 > "${{ steps.meta.outputs.archive_name }}"
 
+      # The path is relative, because the cache only matches if it is the same on both machines.
       - name: Cache built images for deploy job
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.plan.outputs.deploy_services != 'none'
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/${{ steps.meta.outputs.archive_name }}
+          path: ${{ steps.meta.outputs.archive_name }}
           key: analytics-images-${{ github.run_id }}
 
   deploy:
     name: Deploy Analytics Stack
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && needs.build.outputs.deploy_services != 'none'
-    needs: build
+    needs: [verify, build]
     runs-on: ubuntu-latest
     environment: production
 
@@ -263,7 +275,7 @@ jobs:
       - name: Restore built images from cache
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/${{ needs.build.outputs.archive_name }}
+          path: ${{ needs.build.outputs.archive_name }}
           key: analytics-images-${{ github.run_id }}
           fail-on-cache-miss: true
 
@@ -389,7 +401,7 @@ jobs:
             "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_DIR/cm_daily/schema/cm_analytics.sql"
 
           rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" \
-            "${{ runner.temp }}/${ARCHIVE_NAME}" "$DEPLOY_USER@$DEPLOY_HOST:$remote_archive"
+            "$ARCHIVE_NAME" "$DEPLOY_USER@$DEPLOY_HOST:$remote_archive"
 
           remote_env=(
             "ARCHIVE=$(printf '%q' "$remote_archive")"
