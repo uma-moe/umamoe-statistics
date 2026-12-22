@@ -146,8 +146,7 @@ impl PostgresSimDataStore {
         })?;
 
         client.query(sql, params).await.map_err(|err| {
-
-            error!(error = %err, "postgres query failed (timing)");
+            error!(error = %err, "postgres query failed");
             ApiError::Upstream("Upstream database query failed.".to_string())
         })
     }
