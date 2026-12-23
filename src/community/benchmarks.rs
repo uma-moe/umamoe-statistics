@@ -33,8 +33,7 @@ fn priceBuild(skills: &Value) -> Option<i32> {
 }
 
 pub(super) fn publish(tx: &mut Transaction<'_>) -> Result<()> {
-    // Share IDs are unique. Stream builds once and send only priced results back for aggregation.
-    let mut shares = Vec::<String>::new();
+    let mut run_keys = Vec::<String>::new();
     let mut costs = Vec::new();
 
     {
@@ -43,14 +42,17 @@ pub(super) fn publish(tx: &mut Transaction<'_>) -> Result<()> {
             .context("reading eligible final skills")?;
         while let Some(row) = builds.next()? {
             if let Some(cost) = priceBuild(&row.try_get("skill_array")?) {
-                shares.push(row.try_get("share_id")?);
+                run_keys.push(row.try_get("run_key")?);
                 costs.push(cost);
             }
         }
     }
 
-    tx.execute(BENCHMARKS, &[&MIN_TRAINERS, &shares, &costs, &PERCENTILES])
-        .context("aggregating training benchmarks")?;
+    tx.execute(
+        BENCHMARKS,
+        &[&MIN_TRAINERS, &run_keys, &costs, &PERCENTILES],
+    )
+    .context("aggregating training benchmarks")?;
     Ok(())
 }
 

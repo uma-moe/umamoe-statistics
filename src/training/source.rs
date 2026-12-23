@@ -146,7 +146,10 @@ pub fn loadRunsFromPostgresAndR2(
                 WHEN tr.visibility = 'public' AND NOT tr.redact_trainer THEN t.name
                 ELSE NULL
             END AS public_player_name,
-            tr.share_id,
+            CASE
+                WHEN tr.visibility <> 'private' THEN tr.run_id::text
+                ELSE NULL
+            END AS share_id,
             tr.visibility,
             COALESCE(tr.card_id, 0) AS card_id,
             tr.scenario_id,

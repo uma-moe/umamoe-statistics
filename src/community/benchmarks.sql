@@ -3,7 +3,7 @@
            r.sparks->>'blue_stars' AS blue, r.sparks->>'pink_stars' AS pink,
            stats.final_stats, stats.total, priced.cost
     FROM public_runs r
-    LEFT JOIN unnest($2::text[], $3::integer[]) AS priced(share_id, cost) USING (share_id)
+    LEFT JOIN unnest($2::text[], $3::integer[]) AS priced(run_key, cost) ON priced.run_key = r.run_id::text
     -- Accept complete numeric builds in both the current and legacy layouts.
     LEFT JOIN LATERAL (
         SELECT array_agg(value::integer ORDER BY pos) AS final_stats, sum(value::integer) AS total

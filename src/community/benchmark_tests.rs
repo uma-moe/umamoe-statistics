@@ -105,7 +105,10 @@ fn benchmarkSamplesRequireTenDistinctTrainersPerMetric() -> Result<()> {
                    CASE WHEN n = 16 THEN 6 ELSE 5 END, CASE WHEN n = 17 THEN 1234 ELSE 10000 END,
                    CASE WHEN n = 10 THEN '[{"skill_id":777777}]'::jsonb ELSE '[{"skill_id":900011}]'::jsonb END
             FROM generate_series(1,19) n WHERE n <> 18;
-        INSERT INTO training_runs SELECT account_id, scenario_id, run_mode, region, status, sparks,
+        INSERT INTO training_runs (account_id, scenario_id, run_mode, region, status, sparks,
+            rank_score, visibility, share_id, card_id, final_stats, trained_chara_id, share_scope,
+            redact_trainer, has_turn_log, turn_count)
+            SELECT account_id, scenario_id, run_mode, region, status, sparks,
             rank_score, visibility, 'repeat', card_id, final_stats, trained_chara_id, share_scope,
             redact_trainer, has_turn_log, turn_count FROM training_runs WHERE account_id = 1;
     "#)?;

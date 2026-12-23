@@ -167,25 +167,24 @@ fn communityLogScores() -> Result<()> {
             SELECT (n - 1) % 10 + 1, 5,
                    CASE WHEN n <= 50 THEN 'manual' ELSE 'independent' END,
                    CASE WHEN n % 2 = 0 THEN 'jp' ELSE 'global' END,
-                   'completed', n * 100, 'public', 'shared-' || n
+                   'completed', n * 100, 'public',
+                   CASE WHEN n = 51 THEN 'shared-51' ELSE NULL END
             FROM generate_series(1,101) n;
         INSERT INTO training_runs (account_id, scenario_id, status, rank_score, visibility, share_id)
-            SELECT n, 5, 'completed', 20000, 'public', 'excluded-' || n FROM generate_series(11,16) n
+            SELECT n, 5, 'completed', 20000, 'public', NULL FROM generate_series(11,16) n
             UNION ALL
-            SELECT n, 3, 'completed', 1000, 'public', 'tie-' || n FROM generate_series(1,10) n
+            SELECT n, 3, 'completed', 1000, 'public', NULL FROM generate_series(1,10) n
             UNION ALL
-            SELECT n % 9 + 1, 7, 'completed', 1000, 'public', 'small-' || n FROM generate_series(1,90) n
+            SELECT n % 9 + 1, 7, 'completed', 1000, 'public', NULL FROM generate_series(1,90) n
             UNION ALL
-            SELECT n, 0, 'completed', 1000, 'public', 'unknown-' || n FROM generate_series(1,10) n;
+            SELECT n, 0, 'completed', 1000, 'public', NULL FROM generate_series(1,10) n;
         INSERT INTO training_runs (account_id, scenario_id, status, rank_score, visibility, share_id) VALUES
             (1, 5, 'completed', 20000, 'private', 'private'),
             (1, 5, 'completed', 20000, 'unlisted', 'unlisted'),
-            (1, 5, 'completed', 20000, 'public', NULL),
-            (1, 5, 'completed', 20000, 'public', ''),
-            (1, 5, 'running', 20000, 'public', 'running'),
-            (1, 5, 'completed', 0, 'public', 'zero'),
-            (1, 5, 'completed', -1, 'public', 'negative'),
-            (1, 5, 'completed', NULL, 'public', 'absent');
+            (1, 5, 'running', 20000, 'public', NULL),
+            (1, 5, 'completed', 0, 'public', NULL),
+            (1, 5, 'completed', -1, 'public', NULL),
+            (1, 5, 'completed', NULL, 'public', NULL);
     "#)?;
 
     publish(&mut tx, true)?;
