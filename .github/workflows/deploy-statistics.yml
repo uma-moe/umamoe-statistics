@@ -144,6 +144,7 @@ jobs:
       stats_image: ${{ steps.meta.outputs.stats_image }}
       cm_image: ${{ steps.meta.outputs.cm_image }}
       deploy_services: ${{ steps.plan.outputs.deploy_services }}
+      beta_reports: ${{ steps.plan.outputs.beta_reports }}
       apply_schema: ${{ steps.plan.outputs.apply_schema }}
       run_statistics_now: ${{ steps.plan.outputs.run_statistics_now }}
       dataset_version: ${{ steps.plan.outputs.dataset_version }}
@@ -184,6 +185,7 @@ jobs:
 
           {
             echo "deploy_services=$deploy_services"
+            echo "beta_reports=${{ github.event_name == 'workflow_dispatch' && inputs.deploy_services == 'community-stats' && !inputs.apply_schema && !inputs.run_statistics_now }}"
             echo "apply_schema=$apply_schema"
             echo "run_statistics_now=$run_statistics_now"
             echo "dataset_version=$dataset_version"
@@ -260,6 +262,99 @@ jobs:
         with:
           path: ${{ steps.meta.outputs.archive_name }}
           key: analytics-images-${{ github.run_id }}
+
+      - name: Save beta reports image
+        if: steps.plan.outputs.beta_reports == 'true'
+        run: docker save "${{ steps.meta.outputs.stats_image }}" | gzip -1 > "${{ steps.meta.outputs.archive_name }}"
+        shell: bash
+
+      - name: Cache beta reports image
+        if: steps.plan.outputs.beta_reports == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.meta.outputs.archive_name }}
+          key: reports-image-${{ github.run_id }}
+
+  deploy_beta_reports:
+    name: Deploy Beta Community Reports
+    if: needs.build.outputs.beta_reports == 'true'
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    environment: beta
+    steps:
+      - name: Checkout beta deployment script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: deploy/community-reports-beta.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Restore beta reports image
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ needs.build.outputs.archive_name }}
+          key: reports-image-${{ github.run_id }}
+          fail-on-cache-miss: true
+
+      - name: Mask deployment metadata
+        shell: bash
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+
+          mask_value() {
+            local value="$1"
+            if [[ -n "$value" ]]; then
+              echo "::add-mask::$value"
+            fi
+          }
+
+          mask_value "$DEPLOY_HOST"
+          while IFS= read -r known_host_line; do
+            mask_value "$known_host_line"
+            read -r known_host _ key_body _ <<< "$known_host_line"
+            mask_value "$known_host"
+            mask_value "$key_body"
+          done <<< "$DEPLOY_KNOWN_HOSTS"
+
+      - name: Start SSH agent
+        shell: bash
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          : "${DEPLOY_SSH_KEY:?DEPLOY_SSH_KEY secret is required}"
+          eval "$(ssh-agent -s)" >/dev/null
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+          ssh-add - <<< "$DEPLOY_SSH_KEY" >/dev/null 2>&1
+
+      - name: Configure known hosts
+        shell: bash
+        env:
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          : "${DEPLOY_KNOWN_HOSTS:?Set DEPLOY_KNOWN_HOSTS}"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Start the beta reports worker
+        shell: bash
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
+          ARCHIVE: ${{ needs.build.outputs.archive_name }}
+          IMAGE: ${{ needs.build.outputs.stats_image }}
+        run: |
+          set -euo pipefail
+          host="$DEPLOY_USER@$DEPLOY_HOST"
+          ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$host" 'docker load --quiet' < "$ARCHIVE"
+          ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$host" "bash -s -- '$IMAGE'" < deploy/community-reports-beta.sh
 
   deploy:
     name: Deploy Analytics Stack

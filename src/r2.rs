@@ -17,7 +17,7 @@ type HmacSha256 = Hmac<Sha256>;
 include!("types/r2.rs");
 
 impl R2Config {
-    pub(crate) fn fromCliOrEnv(
+    pub fn fromCliOrEnv(
         cli_endpoint: Option<&str>,
         cli_bucket: Option<&str>,
         cli_prefix: Option<&str>,
@@ -79,7 +79,7 @@ impl R2Config {
 }
 
 impl R2Client {
-    pub(crate) fn new(config: R2Config) -> Result<Self> {
+    pub fn new(config: R2Config) -> Result<Self> {
         let http = Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -87,15 +87,15 @@ impl R2Client {
         Ok(Self { http, config })
     }
 
-    pub(crate) fn bucket(&self) -> &str {
+    pub fn bucket(&self) -> &str {
         &self.config.bucket
     }
 
-    pub(crate) fn basePathPrefix(&self) -> &str {
+    pub fn basePathPrefix(&self) -> &str {
         &self.config.base_path_prefix
     }
 
-    pub(crate) fn objectKey(&self, relative_path: &str) -> String {
+    pub fn objectKey(&self, relative_path: &str) -> String {
         let trimmed = relative_path.trim_start_matches('/');
         if self.config.prefix.is_empty() {
             trimmed.to_string()
@@ -106,7 +106,7 @@ impl R2Client {
         }
     }
 
-    pub(crate) fn putObject(
+    pub fn putObject(
         &self,
         key: &str,
         body: Vec<u8>,
@@ -114,7 +114,26 @@ impl R2Client {
         content_encoding: Option<&str>,
         cache_control: Option<&str>,
     ) -> Result<()> {
-        let canonical_uri = buildCanonicalUri(&self.config.bucket, key);
+        self.putObjectToBucket(
+            &self.config.bucket,
+            key,
+            body,
+            content_type,
+            content_encoding,
+            cache_control,
+        )
+    }
+
+    pub fn putObjectToBucket(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        content_encoding: Option<&str>,
+        cache_control: Option<&str>,
+    ) -> Result<()> {
+        let canonical_uri = buildCanonicalUri(bucket, key);
         let url = format!("{}{}", self.config.endpoint, canonical_uri);
 
         let max_attempts = 3usize;
@@ -153,21 +172,30 @@ impl R2Client {
                         thread::sleep(Duration::from_millis(250 * attempt as u64));
                         continue;
                     }
-                    bail!("R2 PUT {key} returned HTTP {}: {text}", status.as_u16());
+                    bail!(
+                        "R2 PUT {bucket}/{key} returned HTTP {}: {text}",
+                        status.as_u16()
+                    );
                 }
                 Err(err) if attempt < max_attempts => {
                     let _ = err;
                     thread::sleep(Duration::from_millis(250 * attempt as u64));
                 }
-                Err(err) => return Err(err).with_context(|| format!("R2 PUT {key} failed")),
+                Err(err) => {
+                    return Err(err).with_context(|| format!("R2 PUT {bucket}/{key} failed"))
+                }
             }
         }
 
         unreachable!("loop returns on final attempt")
     }
 
-    pub(crate) fn getObjectOptional(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let canonical_uri = buildCanonicalUri(&self.config.bucket, key);
+    pub fn getObjectOptional(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.getObjectFromBucket(&self.config.bucket, key)
+    }
+
+    pub fn getObjectFromBucket(&self, bucket: &str, key: &str) -> Result<Option<Vec<u8>>> {
+        let canonical_uri = buildCanonicalUri(bucket, key);
         let url = format!("{}{}", self.config.endpoint, canonical_uri);
 
         let max_attempts = 3usize;
@@ -179,7 +207,7 @@ impl R2Client {
                 Ok(resp) if resp.status().is_success() => {
                     return Ok(Some(
                         resp.bytes()
-                            .with_context(|| format!("read R2 GET {key} body"))?
+                            .with_context(|| format!("read R2 GET {bucket}/{key} body"))?
                             .to_vec(),
                     ));
                 }
@@ -190,17 +218,91 @@ impl R2Client {
                         thread::sleep(Duration::from_millis(250 * attempt as u64));
                         continue;
                     }
-                    bail!("R2 GET {key} returned HTTP {}: {text}", status.as_u16());
+                    bail!(
+                        "R2 GET {bucket}/{key} returned HTTP {}: {text}",
+                        status.as_u16()
+                    );
                 }
                 Err(err) if attempt < max_attempts => {
                     let _ = err;
                     thread::sleep(Duration::from_millis(250 * attempt as u64));
                 }
-                Err(err) => return Err(err).with_context(|| format!("R2 GET {key} failed")),
+                Err(err) => {
+                    return Err(err).with_context(|| format!("R2 GET {bucket}/{key} failed"))
+                }
             }
         }
 
         unreachable!("loop returns on final attempt")
+    }
+
+    pub fn listKeysInBucket(&self, bucket: &str, prefix: &str) -> Result<Vec<String>> {
+        let canonical_uri = buildCanonicalUri(bucket, "");
+        let mut keys = Vec::new();
+        let mut continuation: Option<String> = None;
+
+        loop {
+            let mut params: Vec<(&str, &str)> = vec![("list-type", "2"), ("max-keys", "1000")];
+            if !prefix.is_empty() {
+                params.push(("prefix", prefix));
+            }
+            if let Some(ref token) = continuation {
+                params.push(("continuation-token", token.as_str()));
+            }
+            let query = buildCanonicalQuery(&params);
+            let url = format!("{}{canonical_uri}?{query}", self.config.endpoint);
+
+            let max_attempts = 3usize;
+            let mut body_text = None;
+            for attempt in 1..=max_attempts {
+                let headers = self.signedHeaders(
+                    Method::GET.as_str(),
+                    &canonical_uri,
+                    &params,
+                    &[],
+                    Utc::now(),
+                )?;
+                match self.http.get(&url).headers(headers).send() {
+                    Ok(resp) if resp.status().is_success() => {
+                        body_text = Some(resp.text().context("read R2 ListObjectsV2 XML body")?);
+                        break;
+                    }
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let text = resp.text().unwrap_or_default();
+                        if status.is_server_error() && attempt < max_attempts {
+                            thread::sleep(Duration::from_millis(250 * attempt as u64));
+                            continue;
+                        }
+                        bail!(
+                            "R2 ListObjectsV2 {bucket}/{prefix} returned HTTP {}: {text}",
+                            status.as_u16()
+                        );
+                    }
+                    Err(err) if attempt < max_attempts => {
+                        let _ = err;
+                        thread::sleep(Duration::from_millis(250 * attempt as u64));
+                    }
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("R2 ListObjectsV2 {bucket}/{prefix} failed"))
+                    }
+                }
+            }
+
+            let xml = body_text.unwrap_or_default();
+            let page = parseListObjectsV2Xml(&xml);
+            keys.extend(page.keys);
+            if !page.is_truncated {
+                break;
+            }
+            match page.next_continuation_token {
+                Some(token) if !token.is_empty() => continuation = Some(token),
+                _ => break,
+            }
+        }
+
+        Ok(keys)
     }
 
     fn signedHeaders(
@@ -346,6 +448,51 @@ fn encodeSegment(input: &str) -> String {
     out
 }
 
+struct ListObjectsV2Page {
+    keys: Vec<String>,
+    is_truncated: bool,
+    next_continuation_token: Option<String>,
+}
+
+fn parseListObjectsV2Xml(xml: &str) -> ListObjectsV2Page {
+    let mut keys = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Key>") {
+        let after_start = &rest[start + 5..];
+        let Some(end) = after_start.find("</Key>") else {
+            break;
+        };
+        keys.push(unescapeXml(&after_start[..end]));
+        rest = &after_start[end + 6..];
+    }
+
+    let is_truncated =
+        extractXmlTag(xml, "IsTruncated").is_some_and(|val| val.eq_ignore_ascii_case("true"));
+    let next_continuation_token = extractXmlTag(xml, "NextContinuationToken");
+
+    ListObjectsV2Page {
+        keys,
+        is_truncated,
+        next_continuation_token,
+    }
+}
+
+fn extractXmlTag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)?;
+    Some(unescapeXml(&xml[start..start + end]))
+}
+
+fn unescapeXml(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +580,20 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("R2_ACCESS_KEY_ID"));
+    }
+
+    #[test]
+    fn parsesListObjectsV2XmlPagesAndUnescapesKeys() {
+        let xml = r#"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok+1&amp;2</NextContinuationToken><Contents><Key>u/123/runs/manual/2026-12/a/turns/001.json.gz</Key></Contents><Contents><Key>u/123/runs/manual/2026-12/a/run.json.gz</Key></Contents></ListBucketResult>"#;
+        let page = parseListObjectsV2Xml(xml);
+        assert!(page.is_truncated);
+        assert_eq!(page.next_continuation_token.as_deref(), Some("tok+1&2"));
+        assert_eq!(
+            page.keys,
+            vec![
+                "u/123/runs/manual/2026-12/a/turns/001.json.gz",
+                "u/123/runs/manual/2026-12/a/run.json.gz"
+            ]
+        );
     }
 }
