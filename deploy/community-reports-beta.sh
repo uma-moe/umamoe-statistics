@@ -15,7 +15,8 @@ fi
 
 previous=$(docker ps -aq --filter "name=^/${container}$" --filter "label=$label")
 candidate=$(docker run -d --name "$container-${image: -12}" \
-    --label "$label" --network "$network" --read-only --cap-drop=ALL \
+    --label "$label" --network "$network" --add-host host.docker.internal:host-gateway \
+    --read-only --cap-drop=ALL \
     --security-opt=no-new-privileges --user 65534:65534 \
     --log-opt max-size=5m --log-opt max-file=2 \
     --env-file <(grep '^DATABASE_URL=' "$backend_env") \
