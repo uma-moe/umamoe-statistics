@@ -1,5 +1,4 @@
--- Only discoverable full replays can draw on another record for their final skills.
-SELECT r.share_id, v.skill_array
+SELECT r.run_id::text AS run_key, v.skill_array
 FROM public_runs r
 JOIN veteran_characters v ON v.account_id = r.account_id AND v.trained_chara_id = r.trained_chara_id
     AND v.card_id = r.card_id AND v.scenario_id = r.scenario_id

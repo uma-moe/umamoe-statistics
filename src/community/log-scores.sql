@@ -7,7 +7,7 @@ WITH scores AS (
     LEFT JOIN companion_sync_prefs prefs USING (account_id)
     LEFT JOIN user_privacy_settings privacy USING (account_id)
     WHERE r.status = 'completed' AND r.rank_score > 0 AND r.scenario_id > 0
-      AND r.visibility = 'public' AND r.share_id IS NOT NULL AND r.share_id <> ''
+      AND r.visibility = 'public'
       AND EXISTS (
           SELECT 1 FROM linked_accounts linked
           WHERE linked.account_id = r.account_id AND linked.verification_status = 'verified'

@@ -39,7 +39,6 @@ WITH eligible_runs AS (
     WHERE r.status = 'completed'
       AND r.rank_score > 0
       AND r.visibility = 'public'
-      AND r.share_id IS NOT NULL
       AND COALESCE(s.allow_anon_aggregates, TRUE)
       AND NOT COALESCE(p.profile_hidden, FALSE)
       AND NOT COALESCE('leaderboards' = ANY(p.hidden_sections), FALSE)
