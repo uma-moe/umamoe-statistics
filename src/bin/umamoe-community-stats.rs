@@ -7,6 +7,11 @@ use std::time::{Duration, Instant};
 
 include!("../types/community.rs");
 
+#[path = "../community/benchmarks.rs"]
+mod benchmarks;
+#[path = "../community/skill_costs.rs"]
+mod skill_costs;
+
 fn main() -> Result<()> {
     let args = CommunityArgs::parse();
     dotenvy::dotenv().ok();
@@ -53,7 +58,9 @@ fn refresh(url: &str) -> Result<()> {
 
     publish(&mut tx)?;
     tx.commit()?;
-    println!("Updated community pull, activity and training snapshots");
+    println!(
+        "Updated community pull, activity, training, benchmark, log score and CM score snapshots"
+    );
     Ok(())
 }
 
@@ -62,6 +69,14 @@ fn publish(tx: &mut Transaction<'_>) -> Result<()> {
         .context("aggregating pulls")?;
     tx.execute(include_str!("../community/training.sql"), &[&MIN_TRAINERS])
         .context("aggregating training sparks")?;
+    tx.execute(
+        include_str!("../community/log-scores.sql"),
+        &[&MIN_TRAINERS],
+    )
+    .context("aggregating shared training log scores")?;
+    benchmarks::publish(tx)?;
+    tx.execute(include_str!("../community/cm-scores.sql"), &[&MIN_TRAINERS])
+        .context("aggregating Champions Meeting win rates")?;
     Ok(())
 }
 
