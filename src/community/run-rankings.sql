@@ -45,17 +45,17 @@ WITH eligible_runs AS (
       AND NOT COALESCE('leaderboards' = ANY(p.hidden_sections), FALSE)
       AND NOT COALESCE('companion_summary' = ANY(p.hidden_sections), FALSE)
 ), scoped AS (
-    SELECT region AS scope_region, run_mode, 0::int AS scope_scenario_id, e.*
+    SELECT region AS scope_region, 0::int AS scope_scenario_id, e.*
     FROM eligible_runs e
     UNION ALL
-    SELECT 'all'::varchar(16) AS scope_region, run_mode, 0::int AS scope_scenario_id, e.*
+    SELECT 'all'::varchar(16) AS scope_region, 0::int AS scope_scenario_id, e.*
     FROM eligible_runs e
     UNION ALL
-    SELECT region AS scope_region, run_mode, scenario_id AS scope_scenario_id, e.*
+    SELECT region AS scope_region, scenario_id AS scope_scenario_id, e.*
     FROM eligible_runs e
     WHERE e.scenario_id > 0
     UNION ALL
-    SELECT 'all'::varchar(16) AS scope_region, run_mode, scenario_id AS scope_scenario_id, e.*
+    SELECT 'all'::varchar(16) AS scope_region, scenario_id AS scope_scenario_id, e.*
     FROM eligible_runs e
     WHERE e.scenario_id > 0
 ), best AS (

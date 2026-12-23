@@ -39,6 +39,7 @@ for attempt in {1..155}; do
 
     if [[ $(docker inspect -f '{{.State.Running}}' "$candidate") != true ]] ||
         docker logs "$candidate" 2>&1 | grep -q '^Community statistics refresh failed'; then
+        docker logs --tail=20 "$candidate" 2>&1 | sed -E 's#postgres(ql)?://[^[:space:]]+#<redacted>#g' >&2 || true
         echo "The beta worker could not refresh reports. Check schema and database access." >&2
         exit 1
     fi
