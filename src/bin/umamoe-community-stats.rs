@@ -115,7 +115,12 @@ fn publishExtendedSnapshots(tx: &mut Transaction<'_>) -> Result<()> {
         )
         .context("aggregating companion ownership populations")?;
     }
-    if tableExists(tx, "trainer_cm_event_summary")? && tableExists(tx, "trainer_loh_results")? {
+    if tableExists(tx, "trainer_cm_event_summary")?
+        && tableExists(tx, "trainer_loh_results")?
+        && tableExists(tx, "race_replays")?
+        && tableExists(tx, "trainer_inventory_sync")?
+        && tableExists(tx, "trainer_play_rewards")?
+    {
         tx.execute(include_str!("../community/competition-events.sql"), &[])
             .context("aggregating public competition events")?;
     }

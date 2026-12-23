@@ -49,6 +49,12 @@ fn createTables(tx: &mut Transaction<'_>) -> Result<()> {
             account_id int, trained_chara_id bigint, card_id int, scenario_id int, rank_score bigint,
             skill_array jsonb, PRIMARY KEY (account_id, trained_chara_id)
         );
+        CREATE TEMP TABLE race_replays(
+            account_id int, race_kind text, cm_id int, owner_overview jsonb
+        );
+        CREATE TEMP TABLE trainer_inventory_sync(account_id int, region text);
+        CREATE TEMP TABLE trainer_loh_results(account_id int, region text, heroes_id int);
+        CREATE TEMP TABLE trainer_play_rewards(account_id int, region text);
     "#)?;
     Ok(())
 }
@@ -341,12 +347,14 @@ fn cmScoresRequireTenEligibleTrainersPerEventAndLeague() -> Result<()> {
     let expected = json!({
         "schema_version": 1,
         "events": [
-            {"region": "global", "event": 7, "league": "graded", "sample_trainers": 10, "cutoffs": vec![375_528; 101]}
+            {"region": "global", "event": 7, "league": "graded", "sample_trainers": 13, "cutoffs": vec![375_528; 101]}
         ]
     });
     assert_eq!(scores, expected);
 
-    tx.execute("INSERT INTO companion_sync_prefs VALUES (2, false)", &[])?;
+    tx.batch_execute(
+        "INSERT INTO companion_sync_prefs VALUES (2, false), (3, false), (4, false), (5, false)",
+    )?;
     publish(&mut tx, false)?;
 
     let empty = snapshot(&mut tx, "cm-scores-v1")?;
