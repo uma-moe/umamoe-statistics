@@ -52,6 +52,31 @@ fn createTables(tx: &mut Transaction<'_>) -> Result<()> {
 
 #[test]
 #[ignore = "requires STATISTICS_TEST_DATABASE_URL on localhost"]
+fn reportsLeaveExistingSnapshotsUntouched() -> Result<()> {
+    let mut db = localDatabase()?;
+    let mut tx = db.transaction()?;
+    createTables(&mut tx)?;
+    tx.batch_execute(
+        "INSERT INTO community_stat_snapshots (name, refreshed_at, payload)
+         SELECT name, now(), 'true'::jsonb
+         FROM unnest(ARRAY['pulls-v1','activity-v1','training-v1']) AS name",
+    )?;
+
+    publishReports(&mut tx)?;
+
+    for name in ["pulls-v1", "activity-v1", "training-v1"] {
+        assert_eq!(snapshot(&mut tx, name)?, json!(true));
+    }
+
+    assert!(snapshot(&mut tx, "cm-scores-v1")?["events"].is_array());
+    assert!(snapshot(&mut tx, "log-scores-v1")?["scenarios"].is_array());
+    assert!(snapshot(&mut tx, "training-benchmarks-v1:global:manual")?.is_array());
+    tx.rollback()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires STATISTICS_TEST_DATABASE_URL on localhost"]
 fn communitySnapshots() -> Result<()> {
     let mut db = localDatabase()?;
     let mut tx = db.transaction()?;

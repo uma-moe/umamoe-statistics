@@ -283,6 +283,8 @@ The CM comparison includes verified trainers who allow anonymous aggregation and
 
 Each CM record scores the lower bound of the 95% Wilson interval for its win rate (z = 1.96), multiplied by 1,000,000 and rounded to the nearest integer. This places 80 wins in 80 races (954180) above 5 wins in 5 races (565509). The cm-scores-v1 snapshot stores the trainer count and 101 discrete cutoffs from P0 through P100 for each qualifying group.
 
-Refreshes replace all nine snapshots atomically. Check refreshed_at for pulls-v1, activity-v1, training-v1, log-scores-v1, cm-scores-v1 and the four training-benchmarks-v1:{region}:{mode} snapshots if a refresh fails. The API stops serving snapshots after 15 minutes.
+Use `umamoe-community-stats --reports-only` for the beta worker when another service already refreshes pulls, activity and training. It requires the existing snapshot table and only updates benchmark, log score and CM score snapshots.
+
+Full refreshes replace all nine snapshots atomically. Check refreshed_at for pulls-v1, activity-v1, training-v1, log-scores-v1, cm-scores-v1 and the four training-benchmarks-v1:{region}:{mode} snapshots if a refresh fails. The API stops serving snapshots after 15 minutes.
 
 Each local integration test uses temporary tables and rolls back its transaction. Set STATISTICS_TEST_DATABASE_URL to a local test database and run `cargo test --locked --bin umamoe-community-stats -- --ignored`.

@@ -18,12 +18,12 @@ fn main() -> Result<()> {
     let url = std::env::var("DATABASE_URL").context("DATABASE_URL is required")?;
 
     if args.once {
-        return refresh(&url);
+        return refresh(&url, &args);
     }
 
     loop {
         let start = Instant::now();
-        if let Err(error) = refresh(&url) {
+        if let Err(error) = refresh(&url, &args) {
             eprintln!("Community statistics refresh failed: {error:#}");
         }
 
@@ -32,7 +32,7 @@ fn main() -> Result<()> {
     }
 }
 
-fn refresh(url: &str) -> Result<()> {
+fn refresh(url: &str, args: &CommunityArgs) -> Result<()> {
     let mut db = Client::connect(url, NoTls).context("connecting to analytics database")?;
     let mut tx = db
         .build_transaction()
@@ -45,6 +45,13 @@ fn refresh(url: &str) -> Result<()> {
         &[],
     )?;
     if !lock.get::<_, bool>(0) {
+        return Ok(());
+    }
+
+    if args.reports_only {
+        publishReports(&mut tx)?;
+        tx.commit()?;
+        println!("Updated community benchmark, log score and CM score snapshots");
         return Ok(());
     }
 
@@ -69,6 +76,10 @@ fn publish(tx: &mut Transaction<'_>) -> Result<()> {
         .context("aggregating pulls")?;
     tx.execute(include_str!("../community/training.sql"), &[&MIN_TRAINERS])
         .context("aggregating training sparks")?;
+    publishReports(tx)
+}
+
+fn publishReports(tx: &mut Transaction<'_>) -> Result<()> {
     tx.execute(
         include_str!("../community/log-scores.sql"),
         &[&MIN_TRAINERS],

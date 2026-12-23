@@ -7,4 +7,8 @@ struct CommunityArgs {
     /// Refresh the snapshots once and exit.
     #[arg(long)]
     once: bool,
+
+    /// Refresh only log scores, CM scores and benchmarks in an existing snapshot table.
+    #[arg(long)]
+    reports_only: bool,
 }
