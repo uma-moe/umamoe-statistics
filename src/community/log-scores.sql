@@ -1,5 +1,5 @@
 WITH scores AS (
-    SELECT r.scenario_id, count(*) AS sample_runs,
+    SELECT r.scenario_id, count(*)::bigint AS sample_runs,
            percentile_disc(ARRAY(
                SELECT p::double precision / 100 FROM generate_series(0, 100) p ORDER BY p
            )) WITHIN GROUP (ORDER BY r.rank_score) AS rating_cutoffs
@@ -28,11 +28,18 @@ WITH scores AS (
            ) AS score_percentiles,
            rating_cutoffs, '[]'::jsonb AS turn_curves
     FROM scores
+), snapshot AS (
+    INSERT INTO community_stat_snapshots (name, refreshed_at, payload)
+    SELECT 'log-scores-v1', ($3::text)::timestamptz, jsonb_build_object(
+        'schema_version', 1,
+        'study_date', $2::text,
+        'calculated_at', to_char((($3::text)::timestamptz) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+        'freeze_utc_hour', $4::int,
+        'scenarios', COALESCE(jsonb_agg(scenarios ORDER BY scenario_id), '[]'::jsonb)
+    )
+    FROM scenarios
+    ON CONFLICT (name) DO UPDATE SET refreshed_at = excluded.refreshed_at, payload = excluded.payload
 )
-INSERT INTO community_stat_snapshots (name, refreshed_at, payload)
-SELECT 'log-scores-v1', now(), jsonb_build_object(
-    'schema_version', 1,
-    'scenarios', COALESCE(jsonb_agg(scenarios ORDER BY scenario_id), '[]'::jsonb)
-)
-FROM scenarios
-ON CONFLICT (name) DO UPDATE SET refreshed_at = excluded.refreshed_at, payload = excluded.payload;
+SELECT scenario_id, sample_runs, rating_cutoffs
+FROM scores
+ORDER BY scenario_id;

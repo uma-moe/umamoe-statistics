@@ -38,7 +38,7 @@ fn benchmarksUseEachRunsStatsAndFinalBuildWithinTheSameScope() -> Result<()> {
             VALUES (1,5,101102,'manual','global','completed',15000,'public','extra','[999,999,999,999]');
     "#)?;
 
-    publish(&mut tx)?;
+    publish(&mut tx, false)?;
 
     let manual = snapshot(&mut tx, MANUAL)?;
     assert_eq!(manual[0]["card_id"], json!(null));
@@ -74,7 +74,7 @@ fn benchmarksUseEachRunsStatsAndFinalBuildWithinTheSameScope() -> Result<()> {
     }
 
     tx.execute("INSERT INTO companion_sync_prefs VALUES (1, false)", &[])?;
-    publish(&mut tx)?;
+    publish(&mut tx, false)?;
     assert_eq!(snapshot(&mut tx, MANUAL)?, json!([]));
     assert_eq!(snapshot(&mut tx, INDEPENDENT)?, json!([]));
 
@@ -110,7 +110,7 @@ fn benchmarkSamplesRequireTenDistinctTrainersPerMetric() -> Result<()> {
             redact_trainer, has_turn_log, turn_count FROM training_runs WHERE account_id = 1;
     "#)?;
 
-    publish(&mut tx)?;
+    publish(&mut tx, false)?;
 
     let below = snapshot(&mut tx, MANUAL)?;
     assert_eq!(below[0]["trainers"], 19);
@@ -134,7 +134,7 @@ fn benchmarkSamplesRequireTenDistinctTrainersPerMetric() -> Result<()> {
         "UPDATE training_runs SET final_stats = '[1,2,3,4,5]' WHERE account_id = 10",
         &[],
     )?;
-    publish(&mut tx)?;
+    publish(&mut tx, false)?;
     let enough_stats = snapshot(&mut tx, MANUAL)?;
     assert_eq!(enough_stats[0]["stat_samples"], 11);
     assert_eq!(enough_stats[0]["median_stats"], 15);
@@ -144,7 +144,7 @@ fn benchmarkSamplesRequireTenDistinctTrainersPerMetric() -> Result<()> {
         "UPDATE user_privacy_settings SET hidden_sections = '{}' WHERE account_id = 11",
         &[],
     )?;
-    publish(&mut tx)?;
+    publish(&mut tx, false)?;
     let enough_skills = snapshot(&mut tx, MANUAL)?;
     assert_eq!(enough_skills[0]["effective_sp_samples"], 11);
     assert_eq!(enough_skills[0]["effective_sp"][2], 200);

@@ -20,7 +20,8 @@ RUN --mount=type=cache,id=umamoe-statistics-registry,target=/usr/local/cargo/reg
     && install -D -t /app/bin \
         target/release/umamoe-statistics-generator \
         target/release/umamoe-simdata-api \
-        target/release/umamoe-community-stats
+        target/release/umamoe-community-stats \
+        target/release/umamoe-training-analytics
 
 FROM debian:bookworm-slim AS runtime
 ARG DEBIAN_FRONTEND=noninteractive
@@ -31,6 +32,7 @@ RUN apt-get update \
 COPY --from=builder /app/bin/umamoe-statistics-generator /usr/local/bin/umamoe-statistics-generator
 COPY --from=builder /app/bin/umamoe-simdata-api /usr/local/bin/umamoe-simdata-api
 COPY --from=builder /app/bin/umamoe-community-stats /usr/local/bin/umamoe-community-stats
+COPY --from=builder /app/bin/umamoe-training-analytics /usr/local/bin/umamoe-training-analytics
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 

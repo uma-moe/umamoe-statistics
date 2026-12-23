@@ -11,4 +11,8 @@ struct CommunityArgs {
     /// Refresh only log scores, CM scores and benchmarks in an existing snapshot table.
     #[arg(long)]
     reports_only: bool,
+
+    /// Force an immediate daily log score calculation and lock pass regardless of the 08:00 UTC schedule.
+    #[arg(long)]
+    lock_log_scores: bool,
 }

@@ -37,10 +37,13 @@ fn createTables(tx: &mut Transaction<'_>) -> Result<()> {
             PRIMARY KEY (account_id, cm_id, round_no)
         );
         CREATE TEMP TABLE training_runs(
+            run_id text DEFAULT md5(random()::text || clock_timestamp()::text),
             account_id int, scenario_id int, run_mode text, region text, status text, sparks jsonb,
             rank_score bigint, visibility text, share_id text UNIQUE, card_id int, final_stats jsonb,
             trained_chara_id bigint, share_scope text, redact_trainer boolean DEFAULT false,
-            has_turn_log boolean, turn_count int
+            has_turn_log boolean, turn_count int,
+            historical_log_score smallint, historical_log_score_runs int,
+            current_log_score smallint, log_score_locked_at timestamptz
         );
         CREATE TEMP TABLE veteran_characters(
             account_id int, trained_chara_id bigint, card_id int, scenario_id int, rank_score bigint,
@@ -62,7 +65,7 @@ fn reportsLeaveExistingSnapshotsUntouched() -> Result<()> {
          FROM unnest(ARRAY['pulls-v1','activity-v1','training-v1']) AS name",
     )?;
 
-    publishReports(&mut tx)?;
+    publishReports(&mut tx, true)?;
 
     for name in ["pulls-v1", "activity-v1", "training-v1"] {
         assert_eq!(snapshot(&mut tx, name)?, json!(true));
@@ -98,7 +101,7 @@ fn communitySnapshots() -> Result<()> {
             SELECT n, 4, 'ace', 'global', 'completed', '{"blue_stars":3}' FROM generate_series(1,13) n;
     "#)?;
 
-    publish(&mut tx)?;
+    publish(&mut tx, false)?;
 
     let pulls = snapshot(&mut tx, "pulls-v1")?;
     let recent = &pulls["last_30_days"];
@@ -127,7 +130,7 @@ fn communitySnapshots() -> Result<()> {
     assert_eq!(training["community"][0]["metric"], "blue");
 
     tx.execute("INSERT INTO companion_sync_prefs VALUES (2, false)", &[])?;
-    publish(&mut tx)?;
+    publish(&mut tx, false)?;
 
     let empty = json!({"community": [], "community_totals": {}});
     let updated = snapshot(&mut tx, "pulls-v1")?;
@@ -179,12 +182,16 @@ fn communityLogScores() -> Result<()> {
             (1, 5, 'completed', NULL, 'public', 'absent');
     "#)?;
 
-    publish(&mut tx)?;
+    publish(&mut tx, true)?;
     let scores = snapshot(&mut tx, "log-scores-v1")?;
     let cutoffs: Vec<_> = (1..=101).map(|score| score * 100).collect();
-    let expected = json!({
-        "schema_version": 1,
-        "scenarios": [
+    assert_eq!(scores["schema_version"], 1);
+    assert_eq!(scores["freeze_utc_hour"], 8);
+    assert!(scores["study_date"].is_string());
+    assert!(scores["calculated_at"].is_string());
+    assert_eq!(
+        scores["scenarios"],
+        json!([
             {
                 "scenario_id": 3,
                 "sample_runs": 10,
@@ -205,15 +212,45 @@ fn communityLogScores() -> Result<()> {
                 "rating_cutoffs": cutoffs,
                 "turn_curves": []
             }
-        ]
-    });
-    assert_eq!(scores, expected);
+        ])
+    );
+
+    let mid_row = tx.query_one(
+        "SELECT historical_log_score, current_log_score, historical_log_score_runs, log_score_locked_at IS NOT NULL
+         FROM training_runs WHERE share_id = 'shared-51'",
+        &[],
+    )?;
+    assert_eq!(mid_row.get::<_, Option<i16>>(0), Some(50));
+    assert_eq!(mid_row.get::<_, Option<i16>>(1), Some(50));
+    assert_eq!(mid_row.get::<_, Option<i32>>(2), Some(101));
+    assert!(mid_row.get::<_, bool>(3));
+
+    tx.batch_execute(
+        "INSERT INTO training_runs (account_id, scenario_id, run_mode, region, status, rank_score, visibility, share_id)
+         SELECT (n - 1) % 10 + 1, 5, 'manual', 'global', 'completed', 20000 + n * 100, 'public', 'day2-' || n
+         FROM generate_series(1, 100) n;",
+    )?;
+    let next_day = chrono::Utc::now() + chrono::Duration::days(1);
+    let day2_stats = log_scores::publishAndLockIfDue(&mut tx, MIN_TRAINERS, false, next_day, 8)?;
+    assert!(day2_stats.ran);
+    assert!(day2_stats.locked >= 100);
+    let shifted_row = tx.query_one(
+        "SELECT historical_log_score, current_log_score, historical_log_score_runs
+         FROM training_runs WHERE share_id = 'shared-51'",
+        &[],
+    )?;
+    assert_eq!(shifted_row.get::<_, Option<i16>>(0), Some(50));
+    assert!(shifted_row.get::<_, Option<i16>>(1).unwrap() < 50);
+    assert_eq!(shifted_row.get::<_, Option<i32>>(2), Some(101));
+
+    let same_day = log_scores::publishAndLockIfDue(&mut tx, MIN_TRAINERS, false, next_day, 8)?;
+    assert!(!same_day.ran);
 
     tx.execute("INSERT INTO companion_sync_prefs VALUES (2, false)", &[])?;
-    publish(&mut tx)?;
+    publish(&mut tx, true)?;
 
     let empty = snapshot(&mut tx, "log-scores-v1")?;
-    assert_eq!(empty, json!({"schema_version": 1, "scenarios": []}));
+    assert_eq!(empty["scenarios"], json!([]));
     tx.rollback()?;
     Ok(())
 }
@@ -243,7 +280,7 @@ fn cmScoresCombineRoundsAndRankByLatestLeague() -> Result<()> {
     "#,
     )?;
 
-    publish(&mut tx)?;
+    publish(&mut tx, false)?;
 
     let scores = snapshot(&mut tx, "cm-scores-v1")?;
     // The top two deciles separate 5/5 from 80/80 despite identical raw win rates.
@@ -298,7 +335,7 @@ fn cmScoresRequireTenEligibleTrainersPerEventAndLeague() -> Result<()> {
     "#,
     )?;
 
-    publish(&mut tx)?;
+    publish(&mut tx, false)?;
 
     let scores = snapshot(&mut tx, "cm-scores-v1")?;
     let expected = json!({
@@ -310,7 +347,7 @@ fn cmScoresRequireTenEligibleTrainersPerEventAndLeague() -> Result<()> {
     assert_eq!(scores, expected);
 
     tx.execute("INSERT INTO companion_sync_prefs VALUES (2, false)", &[])?;
-    publish(&mut tx)?;
+    publish(&mut tx, false)?;
 
     let empty = snapshot(&mut tx, "cm-scores-v1")?;
     assert_eq!(empty, json!({"schema_version": 1, "events": []}));
@@ -336,7 +373,7 @@ fn cmScoresSeparateRegionsAndCountLegacyResultsAsGlobal() -> Result<()> {
     "#,
     )?;
 
-    publish(&mut tx)?;
+    publish(&mut tx, false)?;
 
     let global = json!({
         "region": "global", "event": 7, "league": "graded",
@@ -349,7 +386,7 @@ fn cmScoresSeparateRegionsAndCountLegacyResultsAsGlobal() -> Result<()> {
         "INSERT INTO trainer_cm_results_with_region VALUES (20, 7, 1, 'graded', 5, 0, 'jp')",
         &[],
     )?;
-    publish(&mut tx)?;
+    publish(&mut tx, false)?;
 
     let jp = json!({
         "region": "jp", "event": 7, "league": "graded",
