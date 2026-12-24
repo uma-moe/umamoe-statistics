@@ -14,9 +14,21 @@ import time
 import psycopg2
 
 try:
-    from .campaigns import active_campaigns, campaign_environment
+    from .campaigns import (
+        active_campaigns,
+        campaign_environment,
+        default_study_date,
+        is_campaign_active_on,
+        load_resource_cm_end_dates,
+    )
 except ImportError:
-    from campaigns import active_campaigns, campaign_environment
+    from campaigns import (
+        active_campaigns,
+        campaign_environment,
+        default_study_date,
+        is_campaign_active_on,
+        load_resource_cm_end_dates,
+    )
 
 
 class _GracefulExit(BaseException):
@@ -120,7 +132,12 @@ def run_campaign(campaign: str, date: str, freeze: bool = False, overwrite: bool
         raise subprocess.CalledProcessError(rc, args)
 
 
-def next_run(rows: list[tuple[str, str, str]], campaigns: list[str]) -> tuple[str, str] | None:
+def next_run(
+    rows: list[tuple[str, str, str]],
+    campaigns: list[str],
+    *,
+    active_on_date=None,
+) -> tuple[str, str] | None:
     states = {(campaign, date): phase for campaign, date, phase in rows}
     pending = sorted(
         (date, campaigns.index(campaign), campaign)
@@ -128,7 +145,15 @@ def next_run(rows: list[tuple[str, str, str]], campaigns: list[str]) -> tuple[st
         if campaign in campaigns and phase not in ("complete", "failed", "preview-ready")
     )
     for date, priority, campaign in pending:
-        if any(states.get((previous, date)) != "complete" for previous in campaigns[:priority]):
+        blocked = False
+        for previous in campaigns[:priority]:
+            prev_state = states.get((previous, date))
+            if prev_state == "complete":
+                continue
+            if prev_state is not None or active_on_date is None or active_on_date(previous, date):
+                blocked = True
+                break
+        if blocked:
             return None
         return campaign, date
     return None
@@ -155,16 +180,28 @@ def main() -> None:
     args = parse_args()
     _install_signal_handlers()
 
-    selected_campaigns = args.campaigns or os.environ.get("CM_DAILY_CAMPAIGN")
-    campaigns = active_campaigns(selected_campaigns)
-    if not campaigns:
-        print(json.dumps({"sequenceIdle": True, "reason": "no active campaigns"}), flush=True)
-        return
-
     now = dt.datetime.now(dt.UTC)
-    date = args.date or (now.date() if now.hour >= 8 else now.date() - dt.timedelta(days=1)).isoformat()
+    date = args.date or default_study_date(now)
     if dt.datetime.fromisoformat(date + "T08:00:00+00:00") > now:
         raise AssertionError("Future cutoff")
+
+    selected_campaigns = args.campaigns or os.environ.get("CM_DAILY_CAMPAIGN")
+    explicit_override = bool(selected_campaigns or os.environ.get("CM_ACTIVE_CAMPAIGNS", "").strip())
+    freeze_utc_hour = int(os.environ.get("CM_FREEZE_UTC_HOUR") or 8)
+    resource_end_dates = (
+        {}
+        if explicit_override
+        else load_resource_cm_end_dates(freeze_utc_hour=freeze_utc_hour)
+    )
+    campaigns = active_campaigns(
+        selected_campaigns,
+        study_date=date,
+        include_ended=not args.freeze_only,
+        resource_end_dates=resource_end_dates,
+    )
+    if not campaigns:
+        print(json.dumps({"sequenceIdle": True, "reason": "no active campaigns", "date": date}), flush=True)
+        return
 
     dsn = os.environ.get("CM_DATABASE_URL") or os.environ.get("DATABASE_URL")
     if not dsn:
@@ -206,10 +243,37 @@ def main() -> None:
                     return
 
         if args.freeze_only:
+            failed: list[tuple[str, int]] = []
             for campaign in campaigns:
-                run_campaign(campaign, date, freeze=True, overwrite=args.overwrite)
+                try:
+                    run_campaign(campaign, date, freeze=True, overwrite=args.overwrite)
+                except subprocess.CalledProcessError as error:
+                    if _shutdown_signal is not None:
+                        raise
+                    failed.append((campaign, error.returncode))
+                    print(
+                        json.dumps(
+                            {
+                                "sequenceFreezeError": campaign,
+                                "date": date,
+                                "returncode": error.returncode,
+                            }
+                        ),
+                        flush=True,
+                    )
+            if failed:
+                raise subprocess.CalledProcessError(failed[0][1], ["pipeline.py", "--freeze-only"])
             return
 
+        gate_predicate = (
+            None
+            if explicit_override
+            else lambda cid, study_date: is_campaign_active_on(
+                cid,
+                study_date,
+                resource_end_dates=resource_end_dates,
+            )
+        )
         while True:
             with db.cursor() as c:
                 c.execute(
@@ -222,7 +286,7 @@ def main() -> None:
                     (campaigns,),
                 )
                 rows = c.fetchall()
-            next_job = next_run(rows, campaigns)
+            next_job = next_run(rows, campaigns, active_on_date=gate_predicate)
             if not next_job:
                 blocked = [
                     (campaign, d, phase)

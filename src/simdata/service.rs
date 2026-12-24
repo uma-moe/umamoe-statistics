@@ -1,7 +1,7 @@
 use crate::simdata::filter::{
     buildTeamDistributionSql, buildTeamSearchSql, canonicalizeDistributionCacheKey,
-    canonicalizeSlotsKey, canonicalizeTeamsCacheKey, projectTeams, validAggregateKey,
-    validSnapshotId, validTeamId,
+    canonicalizeSlotsKey, canonicalizeTeamsCacheKey, isDailySnapshotId, projectTeams,
+    validAggregateKey, validSnapshotId, validTeamId,
 };
 use crate::simdata::metadata::normalizeRaceConditionMetadata;
 use crate::simdata::repository::SimDataStore;
@@ -53,21 +53,38 @@ pub(crate) async fn getAggregate(
     let cache_key = format!("agg:{snapshot_id}:{key}");
     cache
         .getOrCompute(CacheTier::Immutable, cache_key, async move {
-            let Some(mut payload) = store.fetchAggregatePayload(&snapshot_id, &key).await? else {
-                return Err(ApiError::NotFound(
-                    "SimData aggregate not found.".to_string(),
-                ));
-            };
+            let (resolved_snapshot_id, mut payload, cache_control) =
+                if let Some(payload) = store.fetchAggregatePayload(&snapshot_id, &key).await? {
+                    (snapshot_id, payload, CACHE_CONTROL_AGGREGATE)
+                } else if let Some(active_snapshot_id) =
+                    resolveActiveDailySnapshot(&snapshot_id, store.as_ref()).await?
+                {
+                    let Some(payload) = store
+                        .fetchAggregatePayload(&active_snapshot_id, &key)
+                        .await?
+                    else {
+                        return Err(ApiError::NotFound(
+                            "SimData aggregate not found.".to_string(),
+                        ));
+                    };
+                    (active_snapshot_id, payload, CACHE_CONTROL_SEARCH)
+                } else {
+                    return Err(ApiError::NotFound(
+                        "SimData aggregate not found.".to_string(),
+                    ));
+                };
 
             if key == "uma-usage" {
-                payload = enrichUmaUsageIfMissing(&snapshot_id, payload, store.as_ref()).await?;
+                payload =
+                    enrichUmaUsageIfMissing(&resolved_snapshot_id, payload, store.as_ref()).await?;
             } else if key == "skill-overview" {
                 payload =
-                    enrichSkillOverviewIfMissing(&snapshot_id, payload, store.as_ref()).await?;
+                    enrichSkillOverviewIfMissing(&resolved_snapshot_id, payload, store.as_ref())
+                        .await?;
             }
 
             let normalized = normalizeRaceConditionMetadata(payload);
-            toCachedPayload(&normalized, CACHE_CONTROL_AGGREGATE)
+            toCachedPayload(&normalized, cache_control)
         })
         .await
 }
@@ -84,19 +101,31 @@ pub(crate) async fn getEditorCatalog(
     let cache_key = format!("editor-catalog:{snapshot_id}");
     cache
         .getOrCompute(CacheTier::Immutable, cache_key, async move {
-            let Some(row) = store.fetchEditorCatalog(&snapshot_id).await? else {
-                return Err(ApiError::NotFound(
-                    "SimData snapshot not found.".to_string(),
-                ));
-            };
+            let (resolved_snapshot_id, row, cache_control) =
+                if let Some(row) = store.fetchEditorCatalog(&snapshot_id).await? {
+                    (snapshot_id, row, CACHE_CONTROL_AGGREGATE)
+                } else if let Some(active_snapshot_id) =
+                    resolveActiveDailySnapshot(&snapshot_id, store.as_ref()).await?
+                {
+                    let Some(row) = store.fetchEditorCatalog(&active_snapshot_id).await? else {
+                        return Err(ApiError::NotFound(
+                            "SimData snapshot not found.".to_string(),
+                        ));
+                    };
+                    (active_snapshot_id, row, CACHE_CONTROL_SEARCH)
+                } else {
+                    return Err(ApiError::NotFound(
+                        "SimData snapshot not found.".to_string(),
+                    ));
+                };
             toCachedPayload(
                 &EditorCatalogResponse {
-                    snapshotId: snapshot_id,
+                    snapshotId: resolved_snapshot_id,
                     cards: row.cardIds,
                     skills: row.skillIds,
                     supportCards: row.supportCardIds,
                 },
-                CACHE_CONTROL_AGGREGATE,
+                cache_control,
             )
         })
         .await
@@ -116,13 +145,24 @@ pub(crate) async fn searchTeams(
     cache
         .getOrCompute(CacheTier::Query, cache_key, async move {
             let (sql, values) = buildTeamSearchSql(&snapshot_id, &params);
-            let rows = store.queryTeams(sql, values).await?;
+            let mut rows = store.queryTeams(sql, values).await?;
+            let mut resolved_snapshot_id = snapshot_id;
+            if rows.is_empty() {
+                if let Some(active_snapshot_id) =
+                    resolveActiveDailySnapshot(&resolved_snapshot_id, store.as_ref()).await?
+                {
+                    let (active_sql, active_values) =
+                        buildTeamSearchSql(&active_snapshot_id, &params);
+                    rows = store.queryTeams(active_sql, active_values).await?;
+                    resolved_snapshot_id = active_snapshot_id;
+                }
+            }
             let total_teams = rows.first().and_then(|r| r.totalTeams).unwrap_or(0);
             let total_owners = rows.first().and_then(|r| r.totalOwners).unwrap_or(0);
-            let teams = hydrateTeams(&snapshot_id, &rows, store.as_ref()).await?;
+            let teams = hydrateTeams(&resolved_snapshot_id, &rows, store.as_ref()).await?;
             toCachedPayload(
                 &TeamsResponse {
-                    snapshotId: snapshot_id,
+                    snapshotId: resolved_snapshot_id,
                     totalTeams: total_teams,
                     totalOwners: total_owners,
                     teams,
@@ -148,7 +188,20 @@ pub(crate) async fn getTeamDistribution(
     cache
         .getOrCompute(CacheTier::Query, cache_key, async move {
             let (sql, values) = buildTeamDistributionSql(&snapshot_id, &params);
-            let rows = store.queryTeamDistribution(sql, values).await?;
+            let mut rows = store.queryTeamDistribution(sql, values).await?;
+            let mut resolved_snapshot_id = snapshot_id;
+            if rows.first().map_or(0, |r| r.totalTeams) == 0 {
+                if let Some(active_snapshot_id) =
+                    resolveActiveDailySnapshot(&resolved_snapshot_id, store.as_ref()).await?
+                {
+                    let (active_sql, active_values) =
+                        buildTeamDistributionSql(&active_snapshot_id, &params);
+                    rows = store
+                        .queryTeamDistribution(active_sql, active_values)
+                        .await?;
+                    resolved_snapshot_id = active_snapshot_id;
+                }
+            }
             let first = rows.first();
             let bins = rows
                 .iter()
@@ -165,7 +218,7 @@ pub(crate) async fn getTeamDistribution(
 
             toCachedPayload(
                 &TeamDistributionResponse {
-                    snapshotId: snapshot_id,
+                    snapshotId: resolved_snapshot_id,
                     totalTeams: first.map_or(0, |r| r.totalTeams),
                     averageWinRate: first.and_then(|r| r.averageWinRate),
                     median: first.and_then(|r| r.median),
@@ -192,21 +245,54 @@ pub(crate) async fn getTeam(
     let cache_key = format!("team:{snapshot_id}:{team_id}");
     cache
         .getOrCompute(CacheTier::Immutable, cache_key, async move {
-            let Some(row) = store.fetchTeam(&snapshot_id, &team_id).await? else {
-                return Err(ApiError::NotFound("SimData team not found.".to_string()));
-            };
-            let mut teams = hydrateTeams(&snapshot_id, &[row], store.as_ref()).await?;
+            let (resolved_snapshot_id, row, resolved_via_fallback) =
+                if let Some(row) = store.fetchTeam(&snapshot_id, &team_id).await? {
+                    (snapshot_id, row, false)
+                } else {
+                    let target_snapshot = resolveActiveDailySnapshot(&snapshot_id, store.as_ref())
+                        .await?
+                        .unwrap_or_else(|| snapshot_id.clone());
+                    let by_snapshot = if target_snapshot != snapshot_id {
+                        store.fetchTeam(&target_snapshot, &team_id).await?
+                    } else {
+                        None
+                    };
+                    let resolved_row = if let Some(row) = by_snapshot {
+                        Some(row)
+                    } else if let Some(canonical_id) =
+                        store.resolveTeamAlias(&target_snapshot, &team_id).await?
+                    {
+                        if canonical_id != team_id {
+                            store.fetchTeam(&target_snapshot, &canonical_id).await?
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let Some(row) = resolved_row else {
+                        return Err(ApiError::NotFound("SimData team not found.".to_string()));
+                    };
+                    (target_snapshot, row, true)
+                };
+
+            let mut teams = hydrateTeams(&resolved_snapshot_id, &[row], store.as_ref()).await?;
             let team = teams
                 .pop()
                 .ok_or_else(|| ApiError::NotFound("SimData team not found.".to_string()))?;
+            let cache_control = if resolved_via_fallback {
+                CACHE_CONTROL_SEARCH
+            } else {
+                CACHE_CONTROL_AGGREGATE
+            };
             toCachedPayload(
                 &TeamDetailResponse {
-                    snapshotId: snapshot_id,
+                    snapshotId: resolved_snapshot_id,
                     team,
                     skills: Map::new(),
                     skillIcons: Map::new(),
                 },
-                CACHE_CONTROL_AGGREGATE,
+                cache_control,
             )
         })
         .await
@@ -225,21 +311,69 @@ pub(crate) async fn getOtherTeams(
     let cache_key = format!("other-teams:{snapshot_id}:{team_id}");
     cache
         .getOrCompute(CacheTier::Query, cache_key, async move {
-            let rows = store.fetchOtherTeams(&snapshot_id, &team_id).await?;
-            if rows.is_empty() {
-                return Err(ApiError::NotFound("SimData team not found.".to_string()));
-            }
-            let teams = hydrateTeams(&snapshot_id, &rows, store.as_ref()).await?;
+            let (resolved_snapshot_id, resolved_team_id, rows, resolved_via_fallback) = {
+                let direct = store.fetchOtherTeams(&snapshot_id, &team_id).await?;
+                if !direct.is_empty() {
+                    (snapshot_id, team_id, direct, false)
+                } else {
+                    let target_snapshot = resolveActiveDailySnapshot(&snapshot_id, store.as_ref())
+                        .await?
+                        .unwrap_or_else(|| snapshot_id.clone());
+                    let by_snapshot = if target_snapshot != snapshot_id {
+                        store.fetchOtherTeams(&target_snapshot, &team_id).await?
+                    } else {
+                        Vec::new()
+                    };
+                    if !by_snapshot.is_empty() {
+                        (target_snapshot, team_id, by_snapshot, true)
+                    } else if let Some(canonical_id) =
+                        store.resolveTeamAlias(&target_snapshot, &team_id).await?
+                    {
+                        let aliased = if canonical_id != team_id {
+                            store
+                                .fetchOtherTeams(&target_snapshot, &canonical_id)
+                                .await?
+                        } else {
+                            Vec::new()
+                        };
+                        if aliased.is_empty() {
+                            return Err(ApiError::NotFound("SimData team not found.".to_string()));
+                        }
+                        (target_snapshot, canonical_id, aliased, true)
+                    } else {
+                        return Err(ApiError::NotFound("SimData team not found.".to_string()));
+                    }
+                }
+            };
+            let teams = hydrateTeams(&resolved_snapshot_id, &rows, store.as_ref()).await?;
+            let cache_control = if resolved_via_fallback {
+                CACHE_CONTROL_SEARCH
+            } else {
+                CACHE_CONTROL_OTHER_TEAMS
+            };
             toCachedPayload(
                 &OtherTeamsResponse {
-                    snapshotId: snapshot_id,
-                    sourceTeamId: team_id,
+                    snapshotId: resolved_snapshot_id,
+                    sourceTeamId: resolved_team_id,
                     teams,
                 },
-                CACHE_CONTROL_OTHER_TEAMS,
+                cache_control,
             )
         })
         .await
+}
+
+async fn resolveActiveDailySnapshot(
+    snapshot_id: &str,
+    store: &dyn SimDataStore,
+) -> Result<Option<String>, ApiError> {
+    if !isDailySnapshotId(snapshot_id) {
+        return Ok(None);
+    }
+    match store.resolveSupersededSnapshot(snapshot_id).await? {
+        Some(active) if active != snapshot_id => Ok(Some(active)),
+        _ => Ok(None),
+    }
 }
 
 async fn hydrateTeams(

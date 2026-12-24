@@ -18,9 +18,11 @@ EXPECTED_TABLES = frozenset(
         "cm_benched_teams",
         "cm_team_reviews",
         "cm_snapshot_owners",
+        "cm_campaign_keys",
         "simulation_snapshots",
         "simulation_builds",
         "simulation_teams",
+        "simulation_team_aliases",
         "simulation_aggregate_payloads",
     )
 )
@@ -31,6 +33,7 @@ BACKEND_READ_TABLES = (
     "cm_snapshot_owners",
     "simulation_builds",
     "simulation_snapshots",
+    "simulation_team_aliases",
     "simulation_teams",
 )
 

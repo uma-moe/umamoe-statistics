@@ -131,6 +131,7 @@
     "surface_index": 0,
     "surface": "Turf",
     "start": "2026-12-02",
+    "end": "2026-12-23",
     "course": "CM23 · Nakayama 2,000 m · Turf",
     "distance": "Medium",
     "conditions": "Firm ground · Sunny · Spring · Great mood",
@@ -148,11 +149,11 @@
     "distance_index": 3,
     "surface_index": 0,
     "surface": "Turf",
-    "start": "2026-11-24",
+    "start": "2026-12-24",
     "course": "CM24 · Kyoto 3,200 m · Turf",
     "distance": "Long",
     "conditions": "Firm ground · Sunny · Spring · Great mood",
     "cutoff_at_start": true,
-    "enabled": false
+    "enabled": true
   }
 }

@@ -36,7 +36,7 @@ list_active_campaigns() {
         printf '%s\n' "$CM_DAILY_CAMPAIGN"
         return 0
     fi
-    python -c 'from cm_daily.campaigns import active_campaigns; print(" ".join(active_campaigns()))'
+    python -c 'from cm_daily.campaigns import active_campaigns, load_resource_cm_end_dates; print(" ".join(active_campaigns(resource_end_dates=load_resource_cm_end_dates())))'
 }
 
 run_freeze() {
@@ -105,6 +105,9 @@ case "$MODE" in
         ;;
     backfill-support-card-usage)
         run_interruptible python -u -m cm_daily.backfill_support_card_usage
+        ;;
+    backfill-team-aliases)
+        run_interruptible python -u -m cm_daily.backfill_team_aliases
         ;;
     retire-catalogues)
         run_interruptible python -u -m cm_daily.catalogue_retention --apply

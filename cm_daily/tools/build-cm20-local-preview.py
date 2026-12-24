@@ -18,6 +18,7 @@ from resources import (
     skill_points_cost,
 )
 from support_card_usage import SCHEMA_VERSION as SUPPORT_CARD_USAGE_SCHEMA, support_card_usage
+from team_ids import is_hex64, legacy_team_id, stable_team_id
 
 ROOT = Path(os.environ.get('CM20_RESULT_ROOT','tmp/cm20-publication-10m-20260916'))
 OUT = Path(os.environ.get('CM20_OUTPUT_ROOT','tmp/cm20-local-preview'))
@@ -55,9 +56,12 @@ def unwrap_source_record(record):
 assert unwrap_source_record({'members': []}) == {'members': []}
 assert unwrap_source_record({'sources': [{'members': []}]}) == {'members': []}
 sidecar_db_path=ROOT/'team-catalog.private.sqlite'
+viewer_by_owner = {}
 if sidecar_db_path.exists():
     catalog = sqlite3.connect(f"file:{sidecar_db_path.resolve().as_posix()}?mode=ro", uri=True)
     wanted = {r[0] for r in rows}
+    viewer_by_owner = {int(owner_index): str(viewer_id)
+        for owner_index, viewer_id in catalog.execute('SELECT owner_index,viewer_id FROM players')}
     metadata = {team_id: {'id': team_id, 'signature': signature, 'plannedAppearances': planned}
         for team_id, signature, planned in catalog.execute('SELECT id,signature,planned_appearances FROM teams') if team_id in wanted}
     def source_for(team_id):
@@ -66,6 +70,7 @@ if sidecar_db_path.exists():
     assert set(metadata)==wanted
 elif (ROOT/'team-catalog.private.json').exists():
     private = json.loads((ROOT/'team-catalog.private.json').read_text())
+    viewer_by_owner = {int(p['ownerIndex']): str(p['viewerId']) for p in private.get('players', [])}
     metadata = {t['id']: t for t in private['teams']}
     def source_for(team_id): return unwrap_source_record(metadata[team_id])
 else:
@@ -85,7 +90,20 @@ index = {r[0]: i for i,r in enumerate(rows)}
 lookup = np.full(max(index)+1,-1,dtype=np.int32)
 for key,value in index.items(): lookup[key] = value
 owner_ids = np.array([r[1] for r in rows],dtype=np.int32)
-public_ids = [hashlib.sha256(f'{sid}:{r[0]}:{metadata[r[0]]["signature"]}'.encode()).hexdigest() for r in rows]
+cm_id = (os.environ.get('SIMDATA_CM_ID') or os.environ.get('CM_DAILY_CAMPAIGN') or 'cm20').strip()
+hmac_key = (os.environ.get('CM_TEAM_ID_HMAC_KEY') or '').strip()
+preserve_signature_id = os.environ.get('CM_PRESERVE_SIGNATURE_AS_TEAM_ID') == '1'
+if hmac_key:
+    public_ids = [
+        stable_team_id(cm_id, viewer_by_owner[r[1]], metadata[r[0]]['signature'], hmac_key)
+        for r in rows
+    ]
+elif preserve_signature_id:
+    public_ids = [metadata[r[0]]['signature'] for r in rows]
+    assert all(is_hex64(tid) for tid in public_ids), 'Preserved signature team IDs must be 64-char hex'
+else:
+    public_ids = [legacy_team_id(sid, r[0], metadata[r[0]]['signature']) for r in rows]
+assert len(set(public_ids)) == len(public_ids), 'Duplicate public team IDs generated'
 members = []
 builds = []
 build_map = {}

@@ -351,6 +351,95 @@ class SyntheticPipelineE2ETests(unittest.TestCase):
                     self.assertEqual(member["fans"], 250000)
                     self.assertEqual(member["wins"], 5)
 
+    def test_hmac_team_ids_stay_identical_across_days_and_shifted_catalogue_indices(self):
+        pkg_root = pathlib.Path(__file__).resolve().parent.parent
+        tools_root = pkg_root / "tools"
+        node = os.environ.get("CM20_NODE") or shutil.which("node") or "node"
+        cfg = campaigns.CAMPAIGNS["cm22"]
+        hmac_key = "ab" * 32
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_root = pathlib.Path(tmp) / "state"
+            bundle_dir, bundle_sha = _make_resource_bundle(state_root / "resources" / "synth", cfg)
+
+            def run_day(date: str, owners: list[tuple[int, int]]) -> dict[tuple[int, int, int], str]:
+                sid = f"cm22-{date}"
+                run_root = state_root / "cm22" / "runs" / date
+                captures_dir = run_root / "captures"
+                screen_dir = run_root / "screen"
+                full_dir = run_root / "full"
+                output_dir = run_root / "snapshot"
+                captures_dir.mkdir(parents=True)
+                for i, (viewer_id, base_card_idx) in enumerate(owners):
+                    cap = _make_capture("cm22", cfg, owner_viewer_id=viewer_id, base_card_idx=base_card_idx)
+                    (captures_dir / f"cap_{i}.json").write_text(json.dumps(cap), encoding="utf-8")
+
+                env = {
+                    **os.environ,
+                    **campaigns.campaign_environment("cm22"),
+                    "CM_STATE_ROOT": str(state_root),
+                    "CM_RESOURCES_DIR": bundle_dir,
+                    "CM_RESOURCE_BUNDLE_SHA256": bundle_sha,
+                    "CM_TEAM_ID_HMAC_KEY": hmac_key,
+                    "CM20_PRIORS": "",
+                    "CM20_FORCE_SCREEN": "1",
+                    "CM20_SCREEN_BUDGET": "36",
+                    "CM_FULL_BUDGET": "36",
+                    "CM20_FULL_BUDGET": "36",
+                    "CM20_FULL_RUN_FIRST": "1",
+                    "CM20_GENERATOR_SEED": "54321",
+                    "CM20_JOB_BASENAME": f"-umamoe-cm22-{date}-screen",
+                    "SIMDATA_CM_ID": "cm22",
+                    "PYTHONPATH": f"{pkg_root}{os.pathsep}{pkg_root / 'skill_decoder'}",
+                }
+                subprocess.run(
+                    [node, str(tools_root / "build-cm20-screening.mjs"), str(captures_dir), str(screen_dir)],
+                    cwd=pkg_root,
+                    env=env,
+                    check=True,
+                )
+                _simulate_worker_result(screen_dir, with_skills=False)
+                subprocess.run(
+                    [node, str(tools_root / "build-cm20-publication.mjs"), str(full_dir)],
+                    cwd=pkg_root,
+                    env={**env, "CM20_SCREEN_ROOT": str(screen_dir), "CM20_JOB_BASENAME": f"-umamoe-cm22-{date}-full"},
+                    check=True,
+                )
+                _simulate_worker_result(full_dir, with_skills=False)
+                preview_env = {
+                    **env,
+                    "CM20_RESULT_ROOT": str(full_dir),
+                    "CM20_OUTPUT_ROOT": str(output_dir),
+                    "CM20_SNAPSHOT_ID": sid,
+                    "CM20_STUDY_DATE": date,
+                    "CM20_SNAPSHOT_LABEL": f"CM22 · {date} · Synthetic",
+                }
+                subprocess.run(
+                    [sys.executable, "-u", str(tools_root / "build-cm20-local-preview.py")],
+                    cwd=pkg_root,
+                    env=preview_env,
+                    check=True,
+                )
+                shard_bytes = gzip.decompress((output_dir / "data" / sid / "teams" / "0.json.gz").read_bytes())
+                self.assertNotIn(hmac_key.encode(), shard_bytes)
+                for viewer_id, _ in owners:
+                    self.assertNotIn(str(viewer_id).encode(), shard_bytes)
+                shard = json.loads(shard_bytes)
+                return {
+                    tuple(m["card"] for m in team["members"]): tid
+                    for tid, team in shard["teams"].items()
+                }
+
+            day1 = run_day("2026-11-08", [(911000001, 0), (911000002, 1), (911000003, 2)])
+            # Prepend a new owner with a lower viewer_id (811000000) on Day 2 so every returning
+            # owner's owner_index and row team_id shifts by +1 in the screening catalogue.
+            day2 = run_day("2026-11-09", [(811000000, 3), (911000001, 0), (911000002, 1), (911000003, 2)])
+
+            self.assertEqual(len(day1), 3)
+            self.assertEqual(len(day2), 4)
+            for cards_key, tid in day1.items():
+                self.assertEqual(day2[cards_key], tid)
+
 
 if __name__ == "__main__":
     unittest.main()

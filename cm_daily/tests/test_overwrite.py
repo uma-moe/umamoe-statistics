@@ -201,6 +201,12 @@ class OverwriteTests(unittest.TestCase):
         re_benched = [params for sql, params in cursor.executed if sql.startswith("INSERT INTO cm_benched_teams")]
         self.assertEqual(len(re_benched), 1)
         self.assertEqual(re_benched[0][:5], ("cm23", "1001", "sig_paused", day1, "retained-team cap"))
+        self.assertTrue(
+            any("INSERT INTO cm_analytics.simulation_team_aliases" in sql for sql, _ in cursor.executed)
+        )
+        self.assertTrue(
+            any("DELETE FROM cm_analytics.simulation_team_aliases" in sql for sql, _ in cursor.executed)
+        )
 
 
 if __name__ == "__main__":

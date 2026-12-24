@@ -1062,6 +1062,7 @@ def process_export(
         **base_env,
         "CM20_RESULT_ROOT": str(full_dir),
         "CM20_OUTPUT_ROOT": str(output_dir),
+        "CM_PRESERVE_SIGNATURE_AS_TEAM_ID": "1",
     }
     if not (output_dir / "validation.json").exists():
         p._run_subprocess(

@@ -204,6 +204,30 @@ CREATE TABLE IF NOT EXISTS cm_analytics.cm_snapshot_owners (
 CREATE INDEX IF NOT EXISTS idx_cm_snapshot_owners_snapshot_owner
     ON cm_analytics.cm_snapshot_owners USING btree (snapshot_id, owner_key);
 
+CREATE TABLE IF NOT EXISTS cm_analytics.cm_campaign_keys (
+    campaign_id text NOT NULL,
+    team_id_key text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT cm_campaign_keys_pkey PRIMARY KEY (campaign_id),
+    CONSTRAINT cm_campaign_keys_campaign_id_check CHECK (campaign_id ~ '^[a-z0-9][a-z0-9_-]*$'),
+    CONSTRAINT cm_campaign_keys_key_check CHECK (team_id_key ~ '^[a-f0-9]{64}$')
+);
+
+CREATE TABLE IF NOT EXISTS cm_analytics.simulation_team_aliases (
+    campaign_id text NOT NULL,
+    alias_team_id text NOT NULL,
+    canonical_team_id text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT simulation_team_aliases_pkey PRIMARY KEY (campaign_id, alias_team_id),
+    CONSTRAINT simulation_team_aliases_campaign_id_check CHECK (campaign_id ~ '^[a-z0-9][a-z0-9_-]*$'),
+    CONSTRAINT simulation_team_aliases_alias_check CHECK (alias_team_id ~ '^[a-f0-9]{64}$'),
+    CONSTRAINT simulation_team_aliases_canonical_check CHECK (canonical_team_id ~ '^[a-f0-9]{64}$')
+);
+
+CREATE INDEX IF NOT EXISTS idx_simulation_team_aliases_canonical
+    ON cm_analytics.simulation_team_aliases USING btree (campaign_id, canonical_team_id);
+
 ALTER TABLE cm_analytics.cm_daily_priors
     DROP CONSTRAINT IF EXISTS cm_daily_priors_snapshot_id_fkey;
 ALTER TABLE cm_analytics.cm_daily_priors
@@ -211,10 +235,10 @@ ALTER TABLE cm_analytics.cm_daily_priors
     FOREIGN KEY (snapshot_id) REFERENCES cm_analytics.simulation_snapshots(snapshot_id);
 
 -- Grant least-privilege read access to cross-service consumers when their roles exist.
--- `honsemoe` (umamoe-backend) serves GET /api/v4/cm/teams and reads only the 3 simulation
+-- `honsemoe` (umamoe-backend) serves GET /api/v4/cm/teams and reads only the simulation
 -- tables plus the viewer_id bridge tables (`cm_snapshot_owners`, `cm_known_teams`, `cm_daily_priors`).
 -- `simdata_ro` (optional read-only role for umamoe-simdata-api) stays isolated to the
--- 4 anonymized `simulation_*` tables.
+-- anonymized `simulation_*` tables. Neither role receives access to `cm_campaign_keys`.
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'honsemoe') THEN
@@ -223,6 +247,7 @@ BEGIN
             cm_analytics.simulation_snapshots,
             cm_analytics.simulation_teams,
             cm_analytics.simulation_builds,
+            cm_analytics.simulation_team_aliases,
             cm_analytics.cm_snapshot_owners,
             cm_analytics.cm_known_teams,
             cm_analytics.cm_daily_priors
@@ -235,6 +260,7 @@ BEGIN
             cm_analytics.simulation_snapshots,
             cm_analytics.simulation_builds,
             cm_analytics.simulation_teams,
+            cm_analytics.simulation_team_aliases,
             cm_analytics.simulation_aggregate_payloads
             TO simdata_ro';
     END IF;

@@ -386,6 +386,10 @@ class BackfillCatalogueTests(unittest.TestCase):
 
             team_shard = json.loads(gzip.decompress((data_dir / "teams" / "0.json.gz").read_bytes()))
             self.assertEqual(len(team_shard["teams"]), 3)
+            expected_orig_ids = {
+                hashlib.sha256(f"{sid}:t:{owner_idx}".encode()).hexdigest() for owner_idx in range(3)
+            }
+            self.assertEqual(set(team_shard["teams"].keys()), expected_orig_ids)
             for team in team_shard["teams"].values():
                 for member in team["members"]:
                     self.assertGreaterEqual(member["fans"], 310000)
