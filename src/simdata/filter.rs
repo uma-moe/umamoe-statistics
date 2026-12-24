@@ -14,6 +14,25 @@ pub(crate) fn validSnapshotId(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+pub(crate) fn isDailySnapshotId(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 14 || &bytes[..2] != b"cm" {
+        return false;
+    }
+    let date_start = bytes.len() - 11;
+    let digits = &bytes[2..date_start];
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let tail = &bytes[date_start..];
+    tail[0] == b'-'
+        && tail[1..5].iter().all(u8::is_ascii_digit)
+        && tail[5] == b'-'
+        && tail[6..8].iter().all(u8::is_ascii_digit)
+        && tail[8] == b'-'
+        && tail[9..11].iter().all(u8::is_ascii_digit)
+}
+
 pub(crate) fn validTeamId(value: &str) -> bool {
     value.len() == 64
         && value

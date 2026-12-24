@@ -17,7 +17,7 @@ use axum::http::{Method, Request, StatusCode};
 use flate2::read::GzDecoder;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,8 +36,12 @@ struct MockState {
     teams: Vec<TeamRow>,
     distributions: Vec<TeamDistributionRow>,
     singleTeam: Option<TeamRow>,
+    teamsByKey: HashMap<(String, String), TeamRow>,
     otherTeams: Vec<TeamRow>,
+    otherTeamsByKey: HashMap<(String, String), Vec<TeamRow>>,
     builds: Vec<BuildRow>,
+    supersededSnapshots: HashMap<String, String>,
+    teamAliases: HashMap<(String, String), String>,
     delayMs: u64,
     failManifestError: Option<String>,
     pingOk: bool,
@@ -188,6 +192,12 @@ impl SimDataStore for MockStore {
         Box::pin(async move {
             let mut guard = self.state.lock().unwrap();
             guard.calls.push(format!("team:{snapshot_id}:{team_id}"));
+            if !guard.teamsByKey.is_empty() {
+                return Ok(guard
+                    .teamsByKey
+                    .get(&(snapshot_id.to_string(), team_id.to_string()))
+                    .cloned());
+            }
             Ok(guard.singleTeam.clone())
         })
     }
@@ -202,6 +212,13 @@ impl SimDataStore for MockStore {
             guard
                 .calls
                 .push(format!("other-teams:{snapshot_id}:{team_id}"));
+            if !guard.otherTeamsByKey.is_empty() {
+                return Ok(guard
+                    .otherTeamsByKey
+                    .get(&(snapshot_id.to_string(), team_id.to_string()))
+                    .cloned()
+                    .unwrap_or_default());
+            }
             Ok(guard.otherTeams.clone())
         })
     }
@@ -217,6 +234,34 @@ impl SimDataStore for MockStore {
                 .calls
                 .push(format!("builds:{snapshot_id}:{}", build_ids.len()));
             Ok(guard.builds.clone())
+        })
+    }
+
+    fn resolveSupersededSnapshot<'a>(
+        &'a self,
+        snapshot_id: &'a str,
+    ) -> StoreFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let mut guard = self.state.lock().unwrap();
+            guard.calls.push(format!("resolve-snapshot:{snapshot_id}"));
+            Ok(guard.supersededSnapshots.get(snapshot_id).cloned())
+        })
+    }
+
+    fn resolveTeamAlias<'a>(
+        &'a self,
+        snapshot_id: &'a str,
+        team_id: &'a str,
+    ) -> StoreFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let mut guard = self.state.lock().unwrap();
+            guard
+                .calls
+                .push(format!("resolve-alias:{snapshot_id}:{team_id}"));
+            Ok(guard
+                .teamAliases
+                .get(&(snapshot_id.to_string(), team_id.to_string()))
+                .cloned())
         })
     }
 }
@@ -1095,4 +1140,127 @@ async fn rateLimiterEnforcesPerIpQuotaBeforeStoreQuery() {
         .unwrap();
     let other_resp = app.clone().oneshot(other_req).await.unwrap();
     assert_eq!(other_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn supersededDailySnapshotAndLegacyTeamAliasResolveToActiveSnapshot() {
+    let old_team_id = "8".repeat(64);
+    let canonical_team_id = "f".repeat(64);
+    let stable_team_id = "9".repeat(64);
+    let build_ids = sampleBuildIds();
+
+    let canonical_row = TeamRow {
+        teamId: canonical_team_id.clone(),
+        ownerKey: "p4".to_string(),
+        memberBuildIds: build_ids.clone(),
+        evaluationRaces: 1200,
+        teamWins: 600,
+        memberWins: vec![300, 200, 100],
+        ..Default::default()
+    };
+    let stable_row = TeamRow {
+        teamId: stable_team_id.clone(),
+        ownerKey: "p5".to_string(),
+        memberBuildIds: build_ids.clone(),
+        evaluationRaces: 1000,
+        teamWins: 400,
+        memberWins: vec![200, 150, 50],
+        ..Default::default()
+    };
+
+    let mut state = MockState::default();
+    state
+        .supersededSnapshots
+        .insert("cm23-2026-12-19".to_string(), "cm23-2026-12-20".to_string());
+    state.teamAliases.insert(
+        ("cm23-2026-12-20".to_string(), old_team_id.clone()),
+        canonical_team_id.clone(),
+    );
+    state.teamsByKey.insert(
+        ("cm23-2026-12-20".to_string(), canonical_team_id.clone()),
+        canonical_row.clone(),
+    );
+    state.teamsByKey.insert(
+        ("cm23-2026-12-20".to_string(), stable_team_id.clone()),
+        stable_row.clone(),
+    );
+    state.otherTeamsByKey.insert(
+        ("cm23-2026-12-20".to_string(), canonical_team_id.clone()),
+        vec![canonical_row.clone()],
+    );
+    state.aggregates = VecDeque::from([
+        None,
+        Some(json!({ "snapshotId": "cm23-2026-12-20", "meta": { "course": "CM23" } })),
+    ]);
+    state.builds = build_ids
+        .into_iter()
+        .map(|id| BuildRow {
+            buildId: id,
+            publicData: json!({ "card": 100101, "skills": [] }),
+            fans: None,
+            wins: None,
+        })
+        .collect();
+
+    let store = MockStore::new(state);
+    let app = buildTestRouter(store.clone(), false);
+
+    // 1. Old daily snapshot + old pre-fix team_id resolves via snapshot fallback + alias lookup.
+    let (status, headers, body) = sendReq(
+        &app,
+        &format!("/api/simdata/snapshots/cm23-2026-12-19/teams/{old_team_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["snapshotId"], "cm23-2026-12-20");
+    assert_eq!(body["team"]["id"], canonical_team_id);
+    assert_eq!(headers.get(CACHE_CONTROL).unwrap(), "public, max-age=60");
+
+    // 2. Active daily snapshot + old pre-fix team_id resolves directly via alias lookup.
+    let (status2, _, body2) = sendReq(
+        &app,
+        &format!("/api/simdata/snapshots/cm23-2026-12-20/teams/{old_team_id}"),
+    )
+    .await;
+    assert_eq!(status2, StatusCode::OK);
+    assert_eq!(body2["snapshotId"], "cm23-2026-12-20");
+    assert_eq!(body2["team"]["id"], canonical_team_id);
+
+    // 3. Old daily snapshot + already-stable team_id resolves via snapshot fallback without alias query.
+    let (status3, _, body3) = sendReq(
+        &app,
+        &format!("/api/simdata/snapshots/cm23-2026-12-19/teams/{stable_team_id}"),
+    )
+    .await;
+    assert_eq!(status3, StatusCode::OK);
+    assert_eq!(body3["snapshotId"], "cm23-2026-12-20");
+    assert_eq!(body3["team"]["id"], stable_team_id);
+
+    // 4. Other-teams endpoint resolves old snapshot + alias and returns canonical sourceTeamId.
+    let (status4, headers4, body4) = sendReq(
+        &app,
+        &format!("/api/simdata/snapshots/cm23-2026-12-19/teams/{old_team_id}/other-teams"),
+    )
+    .await;
+    assert_eq!(status4, StatusCode::OK);
+    assert_eq!(body4["snapshotId"], "cm23-2026-12-20");
+    assert_eq!(body4["sourceTeamId"], canonical_team_id);
+    assert_eq!(body4["teams"][0]["id"], canonical_team_id);
+    assert_eq!(headers4.get(CACHE_CONTROL).unwrap(), "public, max-age=60");
+
+    // 5. Aggregate endpoint resolves superseded daily snapshot to active snapshot.
+    let (status5, headers5, body5) =
+        sendReq(&app, "/api/simdata/snapshots/cm23-2026-12-19/summary").await;
+    assert_eq!(status5, StatusCode::OK);
+    assert_eq!(body5["snapshotId"], "cm23-2026-12-20");
+    assert_eq!(headers5.get(CACHE_CONTROL).unwrap(), "public, max-age=60");
+
+    // 6. Unknown team ID still returns 404.
+    let unknown_id = "0".repeat(64);
+    let (status6, _, _) = sendReq(
+        &app,
+        &format!("/api/simdata/snapshots/cm23-2026-12-19/teams/{unknown_id}"),
+    )
+    .await;
+    assert_eq!(status6, StatusCode::NOT_FOUND);
 }

@@ -23,6 +23,14 @@ from lobby_ingest import ingest_campaign, postgres_lobby_tables_available, strea
 from resources import fetch_and_freeze, load_skills, recompute_public_data_skill_points, verify_resource_bundle
 from storagebox import get_storagebox
 from r2_publish import publish_snapshot_assets, publish_usage_and_activate_manifest
+from team_ids import (
+ TEAM_ID_SCHEME_HMAC_V2,
+ ensure_campaign_team_id_key,
+ ensure_campaign_team_id_key_cursor,
+ legacy_team_id,
+ stable_team_id,
+ sync_team_aliases,
+)
 
 HERE = PKG_ROOT / 'tools'
 CAMPAIGN = os.environ.get('CM_DAILY_CAMPAIGN','cm22')
@@ -102,6 +110,12 @@ def write(p,v):
 def digest(p):
  with pathlib.Path(p).open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
 def identity(status): return hashlib.sha256((status['binary']+'\n'+status['resources']).encode()).hexdigest()
+
+def _public_team_id(state,sid,team_id,viewer_id,signature,hmac_key=None):
+ if state.get('teamIdScheme')==TEAM_ID_SCHEME_HMAC_V2:
+  assert hmac_key,'Campaign HMAC key is required for hmac-v2 team IDs'
+  return stable_team_id(CAMPAIGN,str(viewer_id),signature,hmac_key)
+ return legacy_team_id(sid,team_id,signature)
 
 def check_engine_compatibility(root,first,second,stage):
  return _check_engine_compatibility(root,first,second,stage,TerminalFailure)
@@ -350,7 +364,9 @@ def _restore_known_teams_before_date(cursor,campaign,date):
   WHERE campaign_id=%s AND (last_evaluated_at>=%s OR benched_at>=%s)
   ORDER BY viewer_id,signature''',(campaign,date,date))
  affected=cursor.fetchall()
- if not affected:return 0
+ if not affected:
+  sync_team_aliases(cursor,campaign)
+  return 0
  cursor.execute('''SELECT study_date,snapshot_id,priors FROM cm_daily_priors
   WHERE campaign_id=%s AND study_date<%s ORDER BY study_date DESC''',(campaign,date))
  prior_days=cursor.fetchall()
@@ -412,6 +428,7 @@ def _restore_known_teams_before_date(cursor,campaign,date):
      evidence=excluded.evidence,team_data=excluded.team_data,builds_data=excluded.builds_data,updated_at=now()''',
     (campaign,viewer,signature,bench_date,bench_reason,Json(evidence),Json(team),Json(builds)))
   restored+=1
+ sync_team_aliases(cursor,campaign)
  return restored
 
 def reset_for_overwrite(db,date):
@@ -458,23 +475,24 @@ def freeze(db,date,preview=False,cutoff_override=None,overwrite=False):
    assert campaign_day>=1,'Study date precedes the configured campaign start'
    hashes=[]
    seen_shas=set()
+   owner_ids=set()
    if postgres_lobby_tables_available(db):
     for sha,payload in stream_postgres_captures(db,CAMPAIGN,cutoff):
-     write(source/(sha+'.json'),payload);seen_shas.add(sha);hashes.append(sha)
+     write(source/(sha+'.json'),payload);seen_shas.add(sha);hashes.append(sha);owner_ids.add(str(payload['owner']['viewer_id']))
    with db.cursor(name='cm_freeze_captures') as stream:
     stream.itersize=100
     stream.execute('SELECT capture_sha256,payload FROM cm_team_captures WHERE event_id=%s AND COALESCE(archived_at,ingested_at)<=%s AND captured_at<=%s ORDER BY capture_sha256',(CONFIG['event_id'],cutoff,cutoff))
     for sha,payload in stream:
      if sha in seen_shas:continue
-     write(source/(sha+'.json'),payload);seen_shas.add(sha);hashes.append(sha)
+     write(source/(sha+'.json'),payload);seen_shas.add(sha);hashes.append(sha);owner_ids.add(str(payload['owner']['viewer_id']))
    hashes.sort()
-   assert len(hashes)>=3,f'Insufficient {CAMPAIGN.upper()} captures'
+   assert len(hashes)>=3 and len(owner_ids)>=3,f'Insufficient {CAMPAIGN.upper()} captures'
    write(root/'capture-manifest.private.json',{'cutoff':cutoff,'captureSha256s':hashes})
    provenance=root/'provenance';provenance.mkdir(exist_ok=True)
    (provenance/'tools').mkdir(exist_ok=True)
    for name in ('build-cm20-screening.mjs','build-cm20-publication.mjs','build-cm20-local-preview.py','finalize-cm20-local-preview.mjs','finalize-simdata-skill-assets.mjs','simdata-skill-build-counts.mjs'):
     shutil.copy2(HERE/name,provenance/'tools'/name)
-   for name in ('resources.py','resources.mjs','adaptive_sampling.py','competitive_reviews.py','engine_provenance.py','artifact_lifecycle.py','catalogue_retention.py','support_card_usage.py'):
+   for name in ('resources.py','resources.mjs','adaptive_sampling.py','competitive_reviews.py','engine_provenance.py','artifact_lifecycle.py','catalogue_retention.py','support_card_usage.py','team_ids.py'):
     shutil.copy2(PKG_ROOT/name,provenance/name)
    if usage_required(CAMPAIGN+'-'+date):
     for name in ('player_usage.py','player-usage.sql','all-team-usage.sql'):shutil.copy2(PKG_ROOT/name,provenance/name)
@@ -498,8 +516,9 @@ def freeze(db,date,preview=False,cutoff_override=None,overwrite=False):
     WHERE k.campaign_id=%s ORDER BY k.viewer_id,k.signature''',(CAMPAIGN,))
    prior=full_run_first_priors(prior,c.fetchall())
    write(root/'priors.json',prior)
+   ensure_campaign_team_id_key_cursor(c,CAMPAIGN)
    gen_hashes = {p.relative_to(provenance).as_posix():digest(p) for p in sorted(provenance.rglob('*')) if p.is_file()}
-   state={'date':date,'campaign':CAMPAIGN,'eventConfig':CONFIG,'phase':'frozen','publicationMode':'preview' if preview else 'live','selectionPolicy':'full-run-first-v1','pausedReviewPolicy':'competitive-v1','campaignStart':campaign_start,'campaignDay':campaign_day,'fullBudget':configured_full_budget(),'nonce':secrets.token_hex(5),'captures':len(hashes),'cutoff':cutoff,'policyHash':pol_hash,'jobs':{},'priorEngine':prior.get('engineIdentity'),'priorEngineBinary':prior.get('engineBinary'),'resourceVersion':frozen_res['version'],'resourceSha256':res_sha,'resourceDir':res_dir,'generatorSha256s':gen_hashes,**({'overwriteExisting':True} if overwrite else {})}
+   state={'date':date,'campaign':CAMPAIGN,'eventConfig':CONFIG,'phase':'frozen','publicationMode':'preview' if preview else 'live','selectionPolicy':'full-run-first-v1','pausedReviewPolicy':'competitive-v1','teamIdScheme':TEAM_ID_SCHEME_HMAC_V2,'campaignStart':campaign_start,'campaignDay':campaign_day,'fullBudget':configured_full_budget(),'nonce':secrets.token_hex(5),'captures':len(hashes),'cutoff':cutoff,'policyHash':pol_hash,'jobs':{},'priorEngine':prior.get('engineIdentity'),'priorEngineBinary':prior.get('engineBinary'),'resourceVersion':frozen_res['version'],'resourceSha256':res_sha,'resourceDir':res_dir,'generatorSha256s':gen_hashes,**({'overwriteExisting':True} if overwrite else {})}
    c.execute('INSERT INTO cm_daily_runs(campaign_id,study_date,state) VALUES(%s,%s,%s)',(CAMPAIGN,date,Json(state)))
  print(json.dumps({'date':date,'frozenCaptures':len(hashes)}),flush=True)
  return state
@@ -865,9 +884,10 @@ def _publish_streaming(db,root,output,state,status,dry_run):
     assert team_count==report['teams'] and exposures==expected_races*3 and wins==expected_races
     if not existing:
      execute_values(c,'INSERT INTO simulation_aggregate_payloads(snapshot_id,aggregate_key,payload) VALUES %s',aggregates,page_size=20)
+    hmac_key=ensure_campaign_team_id_key_cursor(c,CAMPAIGN) if state.get('teamIdScheme')==TEAM_ID_SCHEME_HMAC_V2 else None
     evidence={}
     for team_id,owner,signature in full_catalog:
-     public_id=hashlib.sha256(f'{sid}:{team_id}:{signature}'.encode()).hexdigest();win,n,ci=metrics[public_id]
+     public_id=_public_team_id(state,sid,team_id,full_players[owner],signature,hmac_key);win,n,ci=metrics[public_id]
      evidence.setdefault(owner,[]).append({'teamId':public_id,'signature':signature,'rate':win/n,'n':n,'ci':ci})
     selected={};benched={}
     for owner,values in evidence.items():
@@ -882,6 +902,7 @@ def _publish_streaming(db,root,output,state,status,dry_run):
     historical_copied=materialize_known_teams(c,sid,screen_players,current_signatures) if not existing else 0
     if not existing:
      persist_snapshot_owners(c,sid,screen_players,CAMPAIGN)
+     sync_team_aliases(c,CAMPAIGN)
     if not existing:
      assert evaluated_stored==team_count
      c.execute('SELECT count(*) FROM simulation_teams WHERE snapshot_id=%s AND NOT is_benched AND NOT is_historical',(sid,));assert c.fetchone()[0]==team_count-newly_benched
@@ -919,11 +940,12 @@ def publish(db,root,output,state,status,dry_run=False):
  assert sum(t[9] for t in teams)==expected_races*3 and sum(t[10] for t in teams)==expected_races
  aggregates=_snapshot_aggregates(sid,folder,snapshot)
  # Priors are private selection state, never public owner/viewer mappings.
- players,screen_catalog=_catalog_rows(root/state['screenFolder']);_,full_catalog=_catalog_rows(root/'full');owned={}
+ players,screen_catalog=_catalog_rows(root/state['screenFolder']);full_players,full_catalog=_catalog_rows(root/'full');owned={}
  for _,owner,signature in screen_catalog:owned.setdefault(owner,[]).append(signature)
+ hmac_key=ensure_campaign_team_id_key(db,CAMPAIGN) if state.get('teamIdScheme')==TEAM_ID_SCHEME_HMAC_V2 else None
  selected={};evidence={}
  for team_id,owner,signature in full_catalog:
-  public_id=hashlib.sha256(f'{sid}:{team_id}:{signature}'.encode()).hexdigest();metrics=details[public_id]
+  public_id=_public_team_id(state,sid,team_id,full_players[owner],signature,hmac_key);metrics=details[public_id]
   evidence.setdefault(owner,[]).append({'teamId':public_id,'signature':signature,'rate':metrics['wins']/metrics['n'],'n':metrics['n'],'ci':metrics['ci']})
  benched={}
  for o,values in evidence.items():
@@ -952,6 +974,7 @@ def publish(db,root,output,state,status,dry_run=False):
    historical_copied=materialize_known_teams(c,sid,players,current_signatures) if not existing else 0
    if not existing:
     persist_snapshot_owners(c,sid,players,CAMPAIGN)
+    sync_team_aliases(c,CAMPAIGN)
    if not existing:
     assert evaluated_stored==len(teams)
     c.execute('SELECT count(*) FROM simulation_teams WHERE snapshot_id=%s AND NOT is_benched AND NOT is_historical',(sid,));assert c.fetchone()[0]==len(teams)-newly_benched
@@ -968,10 +991,11 @@ def publish(db,root,output,state,status,dry_run=False):
  print(json.dumps({'published':sid,'builds':len(builds),'teams':len(teams)}),flush=True)
  return priors
 
-def closed_weak_pool(root,state,upper_rate_threshold=.01,evidence=None):
+def closed_weak_pool(root,state,upper_rate_threshold=.01,evidence=None,hmac_key=None):
  """Find low-rate teams whose wins never escape the low-rate pool."""
  sid=CAMPAIGN+'-'+state['date'];performers=root/'snapshot'/'data'/sid/'performers.json.gz'
  result=root/'full'/'result.sqlite'
+ by_owner_sig=None
  if evidence is None:
   metrics={}
   shards=sorted(performers.parent.joinpath('teams').glob('*.json.gz'))
@@ -981,13 +1005,18 @@ def closed_weak_pool(root,state,upper_rate_threshold=.01,evidence=None):
   if not shards: # Compatibility for legacy compact diagnostic fixtures.
    with gzip.open(performers,'rt') as f:metrics={t['id']:t for t in json.load(f)['teams']}
  else:
-  metrics={e['teamId']:{'wins':round(e['rate']*e['n']),'n':e['n'],'ci':e['ci']}
-           for owner in evidence['owners'] for e in owner.get('publicationEvidence',[])}
+  by_owner_sig={(str(owner['viewerId']),e['signature']):{'wins':round(e['rate']*e['n']),'n':e['n'],'ci':e['ci']}
+                for owner in evidence['owners'] for e in owner.get('publicationEvidence',[])}
+ owners,_=_catalog_rows(root/'full') if (by_owner_sig is not None or state.get('teamIdScheme')==TEAM_ID_SCHEME_HMAC_V2) else ({},[])
  with contextlib.closing(sqlite3.connect(f'file:{result}?mode=ro',uri=True)) as sql:
   teams={row[0]:{'ownerIndex':row[1],'signature':row[2]} for row in sql.execute('SELECT id,owner_index,signature FROM teams')}
   for team_id,team in teams.items():
-   public_id=hashlib.sha256(f'{sid}:{team_id}:{team["signature"]}'.encode()).hexdigest()
-   metric=metrics[public_id];team.update(wins=metric['wins'],n=metric['n'],ci=metric['ci'])
+   if by_owner_sig is not None:
+    metric=by_owner_sig[(str(owners[team['ownerIndex']]),team['signature'])]
+   else:
+    public_id=_public_team_id(state,sid,team_id,owners.get(team['ownerIndex']),team['signature'],hmac_key)
+    metric=metrics[public_id]
+   team.update(wins=metric['wins'],n=metric['n'],ci=metric['ci'])
   initial={team_id for team_id,team in teams.items() if team['ci'][1]<upper_rate_threshold}
   # Disk-backed graph and small result chunks keep RAM independent of race count.
   with tempfile.TemporaryDirectory(prefix='weak-pool-',dir=root) as tmp:
@@ -1091,7 +1120,7 @@ def persist_selection(db,root,state,priors):
     if 'ci' in evidence:exclusion['ci']=evidence['ci']
     if 'teamId' in evidence:exclusion.update(sourceSnapshotId=CAMPAIGN+'-'+state['date'],sourceTeamId=evidence['teamId'])
     old_excluded_teams[(key,evidence['signature'])]=exclusion
- for weak in closed_weak_pool(root,state):
+ for weak in closed_weak_pool(root,state,evidence=priors):
   key=owners[weak['ownerIndex']];signature=weak['signature']
   old_excluded_teams[(key,signature)]={'viewerId':key,'signature':signature,'reason':weak['reason'],
    'wins':weak['wins'],'n':weak['n'],'date':state['date']}
@@ -1179,7 +1208,8 @@ def prepare_full_stage(db,root,state,prepare_only=False):
 
 def process(db,date,prepare_only=False,preview=False,overwrite=False):
  state=freeze(db,date,preview,overwrite=True) if overwrite else freeze(db,date,preview);root=safe_workspace(STATE_ROOT/'runs'/date)
- assert state.get('eventConfig',CONFIG)==CONFIG,'Frozen event configuration changed'
+ scheduling_keys=('enabled','start','end','cutoff_at_start')
+ assert {k:v for k,v in state.get('eventConfig',CONFIG).items() if k not in scheduling_keys}=={k:v for k,v in CONFIG.items() if k not in scheduling_keys},'Frozen event configuration changed'
  if state.get('phase') in ('complete','failed','preview-ready'):return
  # A completed, archived publication no longer depends on raw prescreen files.
  # Validate the pinned publication inputs and resume directly, without generators,
@@ -1217,6 +1247,8 @@ def process(db,date,prepare_only=False,preview=False,overwrite=False):
   if not (output/'validation.json').exists():
    expected_races=expected_full_races(state,final_status.get('races_completed'))
    env={**os.environ,**campaign_environment(CAMPAIGN),'CM_FULL_BUDGET':str(expected_races),'CM20_FULL_BUDGET':str(expected_races),'CM20_RESULT_ROOT':str(full),'CM20_OUTPUT_ROOT':str(output),'CM20_SNAPSHOT_ID':CAMPAIGN+'-'+date,'CM20_STUDY_DATE':date,'CM20_SNAPSHOT_LABEL':CAMPAIGN.upper()+' · '+date+' · '+format_race_count(expected_races)}
+   if state.get('teamIdScheme')==TEAM_ID_SCHEME_HMAC_V2:
+    env['CM_TEAM_ID_HMAC_KEY']=ensure_campaign_team_id_key(db,CAMPAIGN)
    _run_subprocess([os.environ.get('CM20_PYTHON',os.sys.executable),'-u',str(root/'provenance'/'tools'/'build-cm20-local-preview.py')],cwd=PKG_ROOT,env=env)
   run('finalize-cm20-local-preview.mjs',CM20_OUTPUT_ROOT=output,CM20_RESULT_ROOT=full)
   build_skill_assets(db,root,full,output,state)

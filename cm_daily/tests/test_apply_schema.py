@@ -21,6 +21,7 @@ class ApplySchemaTests(unittest.TestCase):
         for table in apply_schema.BACKEND_READ_TABLES:
             self.assertIn(f"cm_analytics.{table}", honsemoe_block)
         self.assertNotIn("cm_analytics.cm_team_captures", honsemoe_block)
+        self.assertNotIn("cm_analytics.cm_campaign_keys", honsemoe_block)
 
         simdata_block = sql.split("rolname = 'simdata_ro'", 1)[1].split("END IF;", 1)[0]
         self.assertIn("GRANT USAGE ON SCHEMA cm_analytics TO simdata_ro", simdata_block)
@@ -28,12 +29,14 @@ class ApplySchemaTests(unittest.TestCase):
             "simulation_snapshots",
             "simulation_builds",
             "simulation_teams",
+            "simulation_team_aliases",
             "simulation_aggregate_payloads",
         ):
             self.assertIn(f"cm_analytics.{table}", simdata_block)
         self.assertNotIn("cm_known_teams", simdata_block)
         self.assertNotIn("cm_daily_priors", simdata_block)
         self.assertNotIn("cm_snapshot_owners", simdata_block)
+        self.assertNotIn("cm_campaign_keys", simdata_block)
 
     def test_apply_schema_verifies_all_tables_and_backend_grants(self):
         mock_cur = MagicMock()
@@ -48,7 +51,7 @@ class ApplySchemaTests(unittest.TestCase):
             result,
             {
                 "schema": "cm_analytics",
-                "tables": 12,
+                "tables": 14,
                 "applied": True,
                 "backend_read_grants": {
                     "role": "honsemoe",

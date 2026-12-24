@@ -59,6 +59,19 @@ pub trait SimDataStore: Send + Sync {
         snapshot_id: &'a str,
         build_ids: &'a [String],
     ) -> StoreFuture<'a, Vec<BuildRow>>;
+    fn resolveSupersededSnapshot<'a>(
+        &'a self,
+        _snapshot_id: &'a str,
+    ) -> StoreFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn resolveTeamAlias<'a>(
+        &'a self,
+        _snapshot_id: &'a str,
+        _team_id: &'a str,
+    ) -> StoreFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 impl QueryParam {
@@ -433,6 +446,59 @@ impl SimDataStore for PostgresSimDataStore {
                     wins: extractNonNegativeInt(row.get("input_wins")),
                 })
                 .collect())
+        })
+    }
+
+    fn resolveSupersededSnapshot<'a>(
+        &'a self,
+        snapshot_id: &'a str,
+    ) -> StoreFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let rows = self
+                .queryRows(
+                    "SELECT active.snapshot_id
+                     FROM simulation_snapshots requested
+                     JOIN simulation_snapshots active
+                       ON active.enabled
+                      AND COALESCE(NULLIF(active.public_metadata->>'cmId', ''), split_part(active.snapshot_id, '-', 1))
+                        = COALESCE(NULLIF(requested.public_metadata->>'cmId', ''), split_part(requested.snapshot_id, '-', 1))
+                     WHERE requested.snapshot_id = $1
+                       AND NOT requested.enabled
+                     ORDER BY active.created_at DESC, active.snapshot_id DESC
+                     LIMIT 1",
+                    &[&snapshot_id],
+                )
+                .await?;
+            Ok(rows
+                .into_iter()
+                .next()
+                .map(|row| row.get::<_, String>("snapshot_id")))
+        })
+    }
+
+    fn resolveTeamAlias<'a>(
+        &'a self,
+        snapshot_id: &'a str,
+        team_id: &'a str,
+    ) -> StoreFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let rows = self
+                .queryRows(
+                    "SELECT a.canonical_team_id
+                     FROM simulation_snapshots s
+                     JOIN simulation_team_aliases a
+                       ON a.campaign_id = COALESCE(NULLIF(s.public_metadata->>'cmId', ''), split_part(s.snapshot_id, '-', 1))
+                      AND a.alias_team_id = $2
+                     WHERE s.snapshot_id = $1
+                       AND s.enabled
+                     LIMIT 1",
+                    &[&snapshot_id, &team_id],
+                )
+                .await?;
+            Ok(rows
+                .into_iter()
+                .next()
+                .map(|row| row.get::<_, String>("canonical_team_id")))
         })
     }
 }
