@@ -827,17 +827,26 @@ def persist_snapshot_owners(cursor,sid,players,campaign):
    rows,
    page_size=1000,
   )
+ # Keep cm_known_teams on the outer side of a materialized LEFT JOIN so Postgres
+ # cannot flip an unanalyzed, freshly inserted snapshot_id to the outer side of
+ # an O(N*M) nested loop over cm_known_teams.
  cursor.execute(
-  '''INSERT INTO cm_snapshot_owners(snapshot_id,viewer_id,owner_key)
-     SELECT DISTINCT t.snapshot_id, k.viewer_id, t.owner_key
-     FROM cm_known_teams k
-     JOIN simulation_teams t
-       ON t.snapshot_id = %s
-      AND t.team_id = k.team_data->>'teamId'
-     WHERE k.campaign_id = %s
-       AND k.team_data ? 'teamId'
+  '''WITH matched AS MATERIALIZED (
+        SELECT k.viewer_id, t.owner_key
+        FROM cm_known_teams k
+        LEFT JOIN simulation_teams t
+          ON t.snapshot_id = %s
+         AND t.team_id = k.team_data->>'teamId'
+        WHERE k.campaign_id = %s
+          AND (k.team_data->>'teamId') IS NOT NULL
+     )
+     INSERT INTO cm_snapshot_owners(snapshot_id,viewer_id,owner_key)
+     SELECT DISTINCT %s, viewer_id, owner_key
+     FROM matched
+     WHERE owner_key IS NOT NULL
+       AND NULLIF(viewer_id, '') IS NOT NULL
      ON CONFLICT DO NOTHING''',
-  (sid,campaign),
+  (sid,campaign,sid),
  )
 
 def _publish_streaming(db,root,output,state,status,dry_run):

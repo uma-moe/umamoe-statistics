@@ -78,6 +78,9 @@ CREATE TABLE IF NOT EXISTS cm_analytics.cm_known_teams (
     CONSTRAINT cm_known_teams_check CHECK ((NOT is_benched) OR (benched_at IS NOT NULL))
 );
 
+CREATE INDEX IF NOT EXISTS idx_cm_known_teams_campaign_team_id
+    ON cm_analytics.cm_known_teams USING btree (campaign_id, (team_data->>'teamId'), viewer_id);
+
 CREATE TABLE IF NOT EXISTS cm_analytics.cm_benched_teams (
     viewer_id text NOT NULL,
     signature text NOT NULL,

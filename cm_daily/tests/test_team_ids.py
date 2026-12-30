@@ -101,8 +101,23 @@ class TeamIdTests(unittest.TestCase):
         self.assertEqual(upsert_params, ("cm23",))
 
         prune_sql, prune_params = cur.executed[1]
+        self.assertIn("WITH stale_canonical AS MATERIALIZED", prune_sql)
+        self.assertIn("EXCEPT", prune_sql)
         self.assertIn("DELETE FROM cm_analytics.simulation_team_aliases", prune_sql)
-        self.assertEqual(prune_params, ("cm23",))
+        self.assertNotIn("OR NOT EXISTS", prune_sql)
+        self.assertEqual(prune_params, ("cm23", "cm23", "cm23", "cm23"))
+
+    def test_persist_snapshot_owners_avoids_inner_join_nested_loop_over_known_teams(self):
+        cur = _FakeCursor(rowcount=3)
+        with unittest.mock.patch.object(pipeline, "execute_values") as mock_exec_values:
+            pipeline.persist_snapshot_owners(cur, "cm24-2026-12-30", {0: "123456789", 1: "987654321"}, "cm24")
+        mock_exec_values.assert_called_once()
+        self.assertEqual(len(cur.executed), 1)
+        sql, params = cur.executed[0]
+        self.assertIn("WITH matched AS MATERIALIZED", sql)
+        self.assertIn("LEFT JOIN simulation_teams t", sql)
+        self.assertIn("INSERT INTO cm_snapshot_owners(snapshot_id,viewer_id,owner_key)", sql)
+        self.assertEqual(params, ("cm24-2026-12-30", "cm24", "cm24-2026-12-30"))
 
     def test_backfill_team_aliases_supports_dry_run_and_apply(self):
         cur_dry = _FakeCursor(responses=[[("cm22",), ("cm23",)], (12,)])

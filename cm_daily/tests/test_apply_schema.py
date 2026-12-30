@@ -15,6 +15,7 @@ class ApplySchemaTests(unittest.TestCase):
         self.assertIn("CREATE SCHEMA cm_analytics", sql)
         for table in sorted(apply_schema.EXPECTED_TABLES):
             self.assertIn(f"CREATE TABLE IF NOT EXISTS cm_analytics.{table}", sql)
+        self.assertIn("CREATE INDEX IF NOT EXISTS idx_cm_known_teams_campaign_team_id", sql)
 
         honsemoe_block = sql.split("rolname = 'honsemoe'", 1)[1].split("END IF;", 1)[0]
         self.assertIn("GRANT USAGE ON SCHEMA cm_analytics TO honsemoe", honsemoe_block)

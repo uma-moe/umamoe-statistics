@@ -190,7 +190,7 @@ def backfill_from_postgres_tables(db) -> dict:
                 JOIN cm_analytics.simulation_teams t
                   ON t.snapshot_id = s.snapshot_id
                  AND t.team_id = k.team_data->>'teamId'
-                WHERE k.team_data ? 'teamId'
+                WHERE (k.team_data->>'teamId') IS NOT NULL
                   AND NULLIF(k.viewer_id, '') IS NOT NULL
                 ON CONFLICT DO NOTHING
                 """

@@ -107,21 +107,39 @@ def sync_team_aliases(cursor, campaign_id: str) -> dict:
     )
     upserted = max(cursor.rowcount, 0)
 
+    # Avoid an `OR NOT EXISTS (...)` correlated subplan over cm_known_teams:
+    # compute orphaned canonical IDs via EXCEPT (HashSetOp/MergeSetOp) and prune
+    # through the (campaign_id, canonical_team_id) index.
     cursor.execute(
         """
+        WITH stale_canonical AS MATERIALIZED (
+            SELECT a.canonical_team_id AS team_id
+            FROM cm_analytics.simulation_team_aliases a
+            WHERE a.campaign_id = %s
+            EXCEPT
+            SELECT k.team_data->>'teamId'
+            FROM cm_analytics.cm_known_teams k
+            WHERE k.campaign_id = %s
+              AND (k.team_data->>'teamId') IS NOT NULL
+        ),
+        stale_aliases AS (
+            SELECT a.campaign_id, a.alias_team_id
+            FROM cm_analytics.simulation_team_aliases a
+            WHERE a.campaign_id = %s
+              AND a.alias_team_id = a.canonical_team_id
+            UNION
+            SELECT a.campaign_id, a.alias_team_id
+            FROM cm_analytics.simulation_team_aliases a
+            JOIN stale_canonical s
+              ON s.team_id = a.canonical_team_id
+            WHERE a.campaign_id = %s
+        )
         DELETE FROM cm_analytics.simulation_team_aliases a
-        WHERE a.campaign_id = %s
-          AND (
-            a.alias_team_id = a.canonical_team_id
-            OR NOT EXISTS (
-              SELECT 1
-              FROM cm_analytics.cm_known_teams k
-              WHERE k.campaign_id = a.campaign_id
-                AND k.team_data->>'teamId' = a.canonical_team_id
-            )
-          )
+        USING stale_aliases d
+        WHERE a.campaign_id = d.campaign_id
+          AND a.alias_team_id = d.alias_team_id
         """,
-        (campaign_id,),
+        (campaign_id, campaign_id, campaign_id, campaign_id),
     )
     pruned = max(cursor.rowcount, 0)
 
