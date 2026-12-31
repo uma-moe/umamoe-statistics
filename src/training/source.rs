@@ -4,6 +4,7 @@ use flate2::read::GzDecoder;
 use postgres::{Client, NoTls};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Read;
@@ -16,6 +17,10 @@ use crate::types::training::{DeckCardSlot, NormalizedTrainingRun, ParentRecord, 
 
 const CARDS_JSON: &str = include_str!("../cards.json");
 const MAX_CACHED_ARCHIVES: usize = 8;
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
+pub const MAX_RECORDING_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
 
 fn jsonBool(val: Option<&Value>) -> Option<bool> {
     match val? {
@@ -59,6 +64,44 @@ pub fn hashAccountId(account_id: &str) -> String {
     hex::encode(&digest[..8])
 }
 
+pub fn decompressBytesWithLimit(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    if bytes.starts_with(&ZSTD_MAGIC) {
+        let decoder =
+            zstd::stream::read::Decoder::new(bytes).context("init zstd decoder for R2 payload")?;
+        let mut out = Vec::new();
+        decoder
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut out)
+            .context("decompress zstd R2 payload")?;
+        if out.len() > max_bytes {
+            anyhow::bail!("decompressed zstd payload exceeds {max_bytes} byte limit");
+        }
+        return Ok(out);
+    }
+
+    if bytes.starts_with(&GZIP_MAGIC) {
+        let decoder = GzDecoder::new(bytes);
+        let mut out = Vec::new();
+        decoder
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut out)
+            .context("gunzip R2 payload")?;
+        if out.len() > max_bytes {
+            anyhow::bail!("decompressed gzip payload exceeds {max_bytes} byte limit");
+        }
+        return Ok(out);
+    }
+
+    if bytes.len() > max_bytes {
+        anyhow::bail!("raw payload exceeds {max_bytes} byte limit");
+    }
+    Ok(bytes.to_vec())
+}
+
+pub fn decompressPayloadBytes(bytes: &[u8]) -> Result<Vec<u8>> {
+    decompressBytesWithLimit(bytes, MAX_RECORDING_BYTES)
+}
+
 pub fn gunzipBytes(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut decoder = GzDecoder::new(bytes);
     let mut out = Vec::new();
@@ -95,8 +138,8 @@ impl ArchiveCache {
                 }
             }
             let mut by_run = HashMap::new();
-            if let Some(gz) = r2.getObjectFromBucket(bucket, archive_key)? {
-                let raw = gunzipBytes(&gz)?;
+            if let Some(bytes) = r2.getObjectFromBucket(bucket, archive_key)? {
+                let raw = decompressBytesWithLimit(&bytes, MAX_ARCHIVE_BYTES)?;
                 let text = String::from_utf8(raw).context("archive JSONL UTF-8")?;
                 for line in text.lines() {
                     let trimmed = line.trim();
@@ -359,10 +402,10 @@ fn fetchTurnDocsFromR2(
     r2_turns_prefix: Option<&str>,
     r2_key: Option<&str>,
 ) -> Result<Vec<Value>> {
-    // Path 0: single compacted log.json.gz per manual run (1 R2 GET, no archive scan)
+    // Path 0: single compacted log.json.zst / log.json.gz per manual run (1 R2 GET, no archive scan)
     if let Some(log_key) = r2_log_key {
-        if let Some(gz) = r2.getObjectFromBucket(runs_bucket, log_key)? {
-            let raw = gunzipBytes(&gz)?;
+        if let Some(bytes) = r2.getObjectFromBucket(runs_bucket, log_key)? {
+            let raw = decompressPayloadBytes(&bytes)?;
             if let Ok(record) = serde_json::from_slice::<Value>(&raw) {
                 let turns = extractTurnsFromArchivedRecord(&record);
                 if !turns.is_empty() {
@@ -381,7 +424,7 @@ fn fetchTurnDocsFromR2(
         }
     }
 
-    // Path 2: per-turn folder `u/{acct}/runs/manual/{YYYY-MM}/{run_id}/turns/*.json.gz`
+    // Path 2: per-turn folder `u/{acct}/runs/manual/{YYYY-MM}/{run_id}/turns/*.json.{zst,gz}`
     if let Some(turns_prefix) = r2_turns_prefix {
         let normalized = if turns_prefix.ends_with('/') {
             turns_prefix.to_string()
@@ -391,18 +434,14 @@ fn fetchTurnDocsFromR2(
         let mut keys: Vec<String> = r2
             .listKeysInBucket(runs_bucket, &normalized)?
             .into_iter()
-            .filter(|k| k.ends_with(".json.gz") || k.ends_with(".json"))
+            .filter(|k| k.ends_with(".json.zst") || k.ends_with(".json.gz") || k.ends_with(".json"))
             .collect();
         keys.sort();
 
         let mut docs = Vec::with_capacity(keys.len());
         for key in keys {
             if let Some(bytes) = r2.getObjectFromBucket(runs_bucket, &key)? {
-                let raw = if key.ends_with(".gz") {
-                    gunzipBytes(&bytes)?
-                } else {
-                    bytes
-                };
+                let raw = decompressPayloadBytes(&bytes)?;
                 if let Ok(doc) = serde_json::from_slice::<Value>(&raw) {
                     docs.push(doc);
                 }
@@ -413,14 +452,10 @@ fn fetchTurnDocsFromR2(
         }
     }
 
-    // Path 3: monolithic run JSON `run.json.gz`
+    // Path 3: monolithic run JSON `run.json.gz` or `log.json.zst` (independent careers)
     if let Some(meta_key) = r2_key {
         if let Some(bytes) = r2.getObjectFromBucket(runs_bucket, meta_key)? {
-            let raw = if meta_key.ends_with(".gz") {
-                gunzipBytes(&bytes)?
-            } else {
-                bytes
-            };
+            let raw = decompressPayloadBytes(&bytes)?;
             if let Ok(doc) = serde_json::from_slice::<Value>(&raw) {
                 return Ok(extractTurnsFromArchivedRecord(&doc));
             }
@@ -430,8 +465,10 @@ fn fetchTurnDocsFromR2(
     Ok(Vec::new())
 }
 
-/// Loads training runs from a local directory mirror of R2 objects (`run.json[.gz]` + sibling `turns/*.json[.gz]`
-/// and/or `*.jsonl[.gz]` archives). Enables 100% deterministic offline & integration testing.
+/// Loads training runs from a local directory mirror of R2 objects (`log.json.zst` / `run.json[.gz|.zst]`
+/// + sibling `turns/*.json[.gz|.zst]` and/or `*.jsonl[.gz|.zst]` archives).
+///
+/// Enables 100% deterministic offline & integration testing.
 pub fn loadRunsFromLocalDir(
     root: &Path,
     card_types: &HashMap<u32, u32>,
@@ -440,6 +477,15 @@ pub fn loadRunsFromLocalDir(
     collectLocalRunsRecursive(root, card_types, &mut results)?;
     Ok(results)
 }
+
+const LOCAL_RUN_FILE_PRIORITY: [&str; 6] = [
+    "log.json.zst",
+    "log.json.gz",
+    "log.json",
+    "run.json.zst",
+    "run.json.gz",
+    "run.json",
+];
 
 fn collectLocalRunsRecursive(
     dir: &Path,
@@ -451,6 +497,60 @@ fn collectLocalRunsRecursive(
     }
     let mut entries: Vec<_> = fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
     entries.sort_by_key(|e| e.file_name());
+
+    let mut primary_run_file: Option<std::path::PathBuf> = None;
+    let mut primary_priority = usize::MAX;
+
+    for entry in &entries {
+        let path = entry.path();
+        if path.is_dir() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if let Some(priority) = LOCAL_RUN_FILE_PRIORITY
+            .iter()
+            .position(|&cand| cand == name)
+        {
+            if priority < primary_priority {
+                primary_priority = priority;
+                primary_run_file = Some(path);
+            }
+        }
+    }
+
+    if let Some(run_path) = primary_run_file {
+        let doc = readJsonFileMaybeCompressed(&run_path)?;
+        let mut turn_docs = extractTurnsFromArchivedRecord(&doc);
+        if turn_docs.is_empty() {
+            let turns_dir = dir.join("turns");
+            if turns_dir.is_dir() {
+                let mut turn_files: Vec<_> = fs::read_dir(&turns_dir)?
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                            n.ends_with(".json")
+                                || n.ends_with(".json.gz")
+                                || n.ends_with(".json.zst")
+                        })
+                    })
+                    .collect();
+                turn_files.sort();
+                for tf in turn_files {
+                    if let Ok(turn_doc) = readJsonFileMaybeCompressed(&tf) {
+                        turn_docs.push(turn_doc);
+                    }
+                }
+            }
+        }
+        let meta = extractMetaFromLogDocument(&doc);
+        if let Some(run) = normalizeRunFromJsonDocument(meta.as_ref(), &turn_docs, card_types) {
+            out.push(run);
+        }
+    }
 
     for entry in entries {
         let path = entry.path();
@@ -466,40 +566,9 @@ fn collectLocalRunsRecursive(
             .and_then(|s| s.to_str())
             .unwrap_or_default();
 
-        if name == "run.json" || name == "run.json.gz" {
-            let meta = readJsonFileMaybeGz(&path)?;
-            let turns_dir = dir.join("turns");
-            let mut turn_docs = Vec::new();
-            if turns_dir.is_dir() {
-                let mut turn_files: Vec<_> = fs::read_dir(&turns_dir)?
-                    .filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(|n| n.ends_with(".json") || n.ends_with(".json.gz"))
-                    })
-                    .collect();
-                turn_files.sort();
-                for tf in turn_files {
-                    if let Ok(doc) = readJsonFileMaybeGz(&tf) {
-                        turn_docs.push(doc);
-                    }
-                }
-            }
-            if turn_docs.is_empty() {
-                turn_docs = extractTurnsFromArchivedRecord(&meta);
-            }
-            if let Some(run) = normalizeRunFromJsonDocument(&meta, &turn_docs, card_types) {
-                out.push(run);
-            }
-        } else if name.ends_with(".jsonl") || name.ends_with(".jsonl.gz") {
+        if name.ends_with(".jsonl") || name.ends_with(".jsonl.gz") || name.ends_with(".jsonl.zst") {
             let bytes = fs::read(&path)?;
-            let raw = if name.ends_with(".gz") {
-                gunzipBytes(&bytes)?
-            } else {
-                bytes
-            };
+            let raw = decompressBytesWithLimit(&bytes, MAX_ARCHIVE_BYTES)?;
             let text = String::from_utf8(raw)?;
             for line in text.lines() {
                 let trimmed = line.trim();
@@ -507,12 +576,11 @@ fn collectLocalRunsRecursive(
                     continue;
                 }
                 if let Ok(rec) = serde_json::from_str::<Value>(trimmed) {
-                    let meta = rec
-                        .get("payload")
-                        .and_then(|p| p.get("run"))
-                        .unwrap_or(&rec);
+                    let meta = extractMetaFromLogDocument(&rec);
                     let turn_docs = extractTurnsFromArchivedRecord(&rec);
-                    if let Some(run) = normalizeRunFromJsonDocument(meta, &turn_docs, card_types) {
+                    if let Some(run) =
+                        normalizeRunFromJsonDocument(meta.as_ref(), &turn_docs, card_types)
+                    {
                         out.push(run);
                     }
                 }
@@ -523,18 +591,49 @@ fn collectLocalRunsRecursive(
     Ok(())
 }
 
-fn readJsonFileMaybeGz(path: &Path) -> Result<Value> {
+fn readJsonFileMaybeCompressed(path: &Path) -> Result<Value> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let raw = if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
-    {
-        gunzipBytes(&bytes)?
-    } else {
-        bytes
-    };
+    let raw =
+        decompressPayloadBytes(&bytes).with_context(|| format!("decompress {}", path.display()))?;
     serde_json::from_slice(&raw).with_context(|| format!("parse JSON {}", path.display()))
+}
+
+fn extractMetaFromLogDocument(doc: &Value) -> Cow<'_, Value> {
+    if let Some(run) = doc.get("run").filter(|v| v.is_object()) {
+        let fallback_keys = [
+            "run_id",
+            "account_id",
+            "region",
+            "scenario_id",
+            "run_mode",
+            "turn_count",
+        ];
+        if let Some(run_obj) = run.as_object() {
+            let needs_fallback = fallback_keys
+                .iter()
+                .any(|k| !run_obj.contains_key(*k) && doc.get(*k).is_some());
+            if !needs_fallback {
+                return Cow::Borrowed(run);
+            }
+            let mut merged = run_obj.clone();
+            for key in fallback_keys {
+                if !merged.contains_key(key) {
+                    if let Some(val) = doc.get(key) {
+                        merged.insert(key.to_string(), val.clone());
+                    }
+                }
+            }
+            return Cow::Owned(Value::Object(merged));
+        }
+    }
+    if let Some(run) = doc
+        .get("payload")
+        .and_then(|p| p.get("run"))
+        .filter(|v| v.is_object())
+    {
+        return Cow::Borrowed(run);
+    }
+    Cow::Borrowed(doc)
 }
 
 fn normalizeRunFromJsonDocument(
@@ -1003,5 +1102,345 @@ mod tests {
         assert_eq!(deck[0].limit_break, 3);
         assert_eq!(deck[1].card_id, 30010);
         assert_eq!(deck[1].limit_break, 1);
+    }
+
+    fn zstdCompressBytes(raw: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(raw, 3).unwrap()
+    }
+
+    fn gzipCompressBytes(raw: &[u8]) -> Vec<u8> {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn sampleV3CareerLogJson(run_id: &str, run_mode: &str, with_turns: bool) -> Value {
+        let turns = if with_turns {
+            json!([
+                { "turn": 1, "stats": [100, 100, 100, 100, 100], "energy": 100, "max_energy": 100, "mood": 3, "fans": 500 },
+                { "turn": 2, "stats": [130, 100, 110, 100, 100], "energy": 80, "max_energy": 100, "mood": 4, "fans": 1200 }
+            ])
+        } else {
+            json!([])
+        };
+        let turn_count = turns.as_array().map_or(0, Vec::len);
+        json!({
+            "v": 3,
+            "run_id": run_id,
+            "account_id": "123456789",
+            "region": "global",
+            "scenario_id": 5,
+            "run_mode": run_mode,
+            "turn_count": turn_count,
+            "turns": turns,
+            "run": {
+                "run_id": run_id,
+                "account_id": "123456789",
+                "card_id": 100601,
+                "scenario_id": 5,
+                "region": "global",
+                "run_mode": run_mode,
+                "status": "completed",
+                "rank_score": 21500,
+                "final_stats": { "speed": 1220, "stamina": 780, "power": 1040, "guts": 540, "wiz": 910 },
+                "deck": [30028, 30037],
+                "sparks": { "blue_stars": 3, "pink_stars": 2, "green_stars": 2, "white_count": 5, "white_3star_count": 1 },
+                "summary_metrics": { "races_run": 15, "fans": 290000, "unspent_sp": 1650 },
+                "completed_at": "2026-12-05T12:00:00Z"
+            }
+        })
+    }
+
+    fn spawnMockR2Server(
+        objects: HashMap<String, Vec<u8>>,
+        expected_requests: usize,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..expected_requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .split('?')
+                    .next()
+                    .unwrap_or("/");
+                if let Some(body) = objects.get(path) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(header.as_bytes()).unwrap();
+                    stream.write_all(body).unwrap();
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn decompressesZstdGzipAndRawPayloadsByMagicBytes() {
+        let payload = br#"{"v":3,"turns":[{"turn":1}]}"#;
+        let zst = zstdCompressBytes(payload);
+        assert!(zst.starts_with(&ZSTD_MAGIC));
+        assert_eq!(decompressPayloadBytes(&zst).unwrap(), payload);
+
+        let gz = gzipCompressBytes(payload);
+        assert!(gz.starts_with(&GZIP_MAGIC));
+        assert_eq!(decompressPayloadBytes(&gz).unwrap(), payload);
+
+        assert_eq!(decompressPayloadBytes(payload).unwrap(), payload);
+    }
+
+    #[test]
+    fn rejectsDecompressionBombsOverSizeLimit() {
+        let small_limit = 64;
+        let oversized = vec![b'a'; small_limit + 1];
+
+        let zst_err = decompressBytesWithLimit(&zstdCompressBytes(&oversized), small_limit)
+            .unwrap_err()
+            .to_string();
+        assert!(zst_err.contains("exceeds 64 byte limit"));
+
+        let gz_err = decompressBytesWithLimit(&gzipCompressBytes(&oversized), small_limit)
+            .unwrap_err()
+            .to_string();
+        assert!(gz_err.contains("exceeds 64 byte limit"));
+
+        let raw_err = decompressBytesWithLimit(&oversized, small_limit)
+            .unwrap_err()
+            .to_string();
+        assert!(raw_err.contains("exceeds 64 byte limit"));
+
+        let bomb_zst = zstdCompressBytes(&vec![b' '; MAX_RECORDING_BYTES + 1]);
+        let max_err = decompressPayloadBytes(&bomb_zst).unwrap_err().to_string();
+        assert!(max_err.contains("byte limit"));
+    }
+
+    #[test]
+    fn fetchTurnDocsFromR2HandlesZstdGzipAndRawOnLogKeyAndR2Key() {
+        let v3_zst_doc = sampleV3CareerLogJson("run-r2-zst", "manual", true);
+        let v2_gz_doc = json!({
+            "v": 2,
+            "run_id": "run-r2-gz",
+            "turns": [{ "turn": 5 }, { "turn": 6 }]
+        });
+        let raw_doc = json!({
+            "v": 2,
+            "run_id": "run-r2-raw",
+            "turns": [{ "turn": 9 }]
+        });
+        let v3_ind_doc = sampleV3CareerLogJson("run-r2-ind", "independent", false);
+
+        let mut objects = HashMap::new();
+        objects.insert(
+            "/umamoe-runs/u/1/runs/manual/2026-12/run-r2-zst/log.json.zst".to_string(),
+            zstdCompressBytes(&serde_json::to_vec(&v3_zst_doc).unwrap()),
+        );
+        objects.insert(
+            "/umamoe-runs/u/1/runs/manual/2026-12/run-r2-gz/log.json.gz".to_string(),
+            gzipCompressBytes(&serde_json::to_vec(&v2_gz_doc).unwrap()),
+        );
+        objects.insert(
+            "/umamoe-runs/u/1/runs/manual/2026-12/run-r2-raw/log.json".to_string(),
+            serde_json::to_vec(&raw_doc).unwrap(),
+        );
+        objects.insert(
+            "/umamoe-runs/u/1/runs/independent/2026-12/run-r2-ind/log.json.zst".to_string(),
+            zstdCompressBytes(&serde_json::to_vec(&v3_ind_doc).unwrap()),
+        );
+        objects.insert(
+            "/umamoe-runs/u/1/runs/manual/2026-12/run-r2-zst/r2-key.json.zst".to_string(),
+            zstdCompressBytes(&serde_json::to_vec(&v3_zst_doc).unwrap()),
+        );
+
+        let (endpoint, handle) = spawnMockR2Server(objects, 5);
+        let r2 = R2Client::new(crate::r2::R2Config {
+            endpoint,
+            host: "127.0.0.1".to_string(),
+            access_key_id: "TESTKEY".to_string(),
+            secret_access_key: "TESTSECRET".to_string(),
+            bucket: "umamoe-data".to_string(),
+            prefix: String::new(),
+            base_path_prefix: String::new(),
+        })
+        .unwrap();
+        let mut cache = ArchiveCache::new();
+
+        let turns_zst = fetchTurnDocsFromR2(
+            &r2,
+            "umamoe-runs",
+            &mut cache,
+            "run-r2-zst",
+            Some("u/1/runs/manual/2026-12/run-r2-zst/log.json.zst"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(turns_zst.len(), 2);
+        assert_eq!(turns_zst[0]["turn"], 1);
+
+        let turns_gz = fetchTurnDocsFromR2(
+            &r2,
+            "umamoe-runs",
+            &mut cache,
+            "run-r2-gz",
+            Some("u/1/runs/manual/2026-12/run-r2-gz/log.json.gz"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(turns_gz.len(), 2);
+        assert_eq!(turns_gz[0]["turn"], 5);
+
+        let turns_raw = fetchTurnDocsFromR2(
+            &r2,
+            "umamoe-runs",
+            &mut cache,
+            "run-r2-raw",
+            Some("u/1/runs/manual/2026-12/run-r2-raw/log.json"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(turns_raw.len(), 1);
+        assert_eq!(turns_raw[0]["turn"], 9);
+
+        let turns_ind_r2_key = fetchTurnDocsFromR2(
+            &r2,
+            "umamoe-runs",
+            &mut cache,
+            "run-r2-ind",
+            None,
+            None,
+            None,
+            Some("u/1/runs/independent/2026-12/run-r2-ind/log.json.zst"),
+        )
+        .unwrap();
+        assert!(turns_ind_r2_key.is_empty());
+
+        let turns_manual_r2_key = fetchTurnDocsFromR2(
+            &r2,
+            "umamoe-runs",
+            &mut cache,
+            "run-r2-zst",
+            None,
+            None,
+            None,
+            Some("u/1/runs/manual/2026-12/run-r2-zst/r2-key.json.zst"),
+        )
+        .unwrap();
+        assert_eq!(turns_manual_r2_key.len(), 2);
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn loadRunsFromLocalDirImportsLogJsonZstV3AndJsonlZstWithoutDuplication() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!("umamoe-source-zst-{nonce}"));
+        let manual_dir = temp_root.join("u/123456789/runs/manual/2026-12/run-local-zst");
+        let ind_dir = temp_root.join("u/123456789/runs/independent/2026-12/run-local-ind");
+        let turns_zst_dir = temp_root.join("u/123456789/runs/manual/2026-12/run-turns-zst");
+        let arch_dir = temp_root.join("u/123456789/archive/manual");
+        fs::create_dir_all(&manual_dir).unwrap();
+        fs::create_dir_all(&ind_dir).unwrap();
+        fs::create_dir_all(turns_zst_dir.join("turns")).unwrap();
+        fs::create_dir_all(&arch_dir).unwrap();
+
+        let manual_v3 = sampleV3CareerLogJson("run-local-zst", "manual", true);
+        fs::write(
+            manual_dir.join("log.json.zst"),
+            zstdCompressBytes(&serde_json::to_vec(&manual_v3).unwrap()),
+        )
+        .unwrap();
+        fs::write(
+            manual_dir.join("run.json.gz"),
+            gzipCompressBytes(&serde_json::to_vec(&manual_v3["run"]).unwrap()),
+        )
+        .unwrap();
+
+        let ind_v3 = sampleV3CareerLogJson("run-local-ind", "independent", false);
+        fs::write(
+            ind_dir.join("log.json.zst"),
+            zstdCompressBytes(&serde_json::to_vec(&ind_v3).unwrap()),
+        )
+        .unwrap();
+
+        let mut split_run = manual_v3["run"].clone();
+        split_run["run_id"] = json!("run-turns-zst");
+        fs::write(
+            turns_zst_dir.join("run.json.zst"),
+            zstdCompressBytes(&serde_json::to_vec(&split_run).unwrap()),
+        )
+        .unwrap();
+        fs::write(
+            turns_zst_dir.join("turns/001.json.zst"),
+            zstdCompressBytes(
+                &serde_json::to_vec(&json!({ "turn": 1, "stats": [100, 100, 100, 100, 100], "energy": 100, "max_energy": 100, "mood": 3, "fans": 1 })).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let jsonl_v3 = sampleV3CareerLogJson("run-jsonl-zst", "manual", true);
+        let jsonl_line = format!("{jsonl_v3}\n");
+        fs::write(
+            arch_dir.join("2026-12.jsonl.zst"),
+            zstdCompressBytes(jsonl_line.as_bytes()),
+        )
+        .unwrap();
+
+        let card_types = loadSupportCardTypeMap().unwrap();
+        let runs = loadRunsFromLocalDir(&temp_root, &card_types).unwrap();
+        assert_eq!(runs.len(), 4);
+
+        let manual = runs.iter().find(|r| r.run_id == "run-local-zst").unwrap();
+        assert_eq!(manual.rank_score, 21500);
+        assert!(manual.has_turn_log);
+        assert_eq!(manual.telemetry.as_ref().unwrap().turns.len(), 2);
+
+        let ind = runs.iter().find(|r| r.run_id == "run-local-ind").unwrap();
+        assert_eq!(ind.run_mode, "independent");
+        assert!(!ind.has_turn_log);
+        assert_eq!(ind.rank_score, 21500);
+
+        let split = runs.iter().find(|r| r.run_id == "run-turns-zst").unwrap();
+        assert!(split.has_turn_log);
+        assert_eq!(split.telemetry.as_ref().unwrap().turns.len(), 1);
+
+        let jsonl_run = runs.iter().find(|r| r.run_id == "run-jsonl-zst").unwrap();
+        assert!(jsonl_run.has_turn_log);
+        assert_eq!(jsonl_run.telemetry.as_ref().unwrap().turns.len(), 2);
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }
