@@ -107,12 +107,31 @@ fn hasLogScoreColumns(tx: &mut Transaction<'_>) -> Result<bool> {
     Ok(row.get(0))
 }
 
+#[allow(dead_code)]
 pub(super) fn publishAndLockIfDue(
     tx: &mut Transaction<'_>,
     min_trainers: i64,
     force: bool,
     now: DateTime<Utc>,
     freeze_utc_hour: u32,
+) -> Result<DailyLogScoreStats> {
+    publishAndLockIfDueWithTables(
+        tx,
+        min_trainers,
+        force,
+        now,
+        freeze_utc_hour,
+        umamoe_statistics_generator::readNewStatisticsTables(),
+    )
+}
+
+pub(super) fn publishAndLockIfDueWithTables(
+    tx: &mut Transaction<'_>,
+    min_trainers: i64,
+    force: bool,
+    now: DateTime<Utc>,
+    freeze_utc_hour: u32,
+    use_new_tables: bool,
 ) -> Result<DailyLogScoreStats> {
     let study_date = dailyStudyDate(now, freeze_utc_hour);
     if !force && !shouldRunDailyLogScores(tx, study_date)? {
@@ -124,9 +143,17 @@ pub(super) fn publishAndLockIfDue(
         return Ok(DailyLogScoreStats::default());
     }
 
-    publishAndLockForDate(tx, min_trainers, study_date, now, freeze_utc_hour)
+    publishAndLockForDateWithTables(
+        tx,
+        min_trainers,
+        study_date,
+        now,
+        freeze_utc_hour,
+        use_new_tables,
+    )
 }
 
+#[allow(dead_code)]
 pub(super) fn publishAndLockForDate(
     tx: &mut Transaction<'_>,
     min_trainers: i64,
@@ -134,12 +161,35 @@ pub(super) fn publishAndLockForDate(
     now: DateTime<Utc>,
     freeze_utc_hour: u32,
 ) -> Result<DailyLogScoreStats> {
+    publishAndLockForDateWithTables(
+        tx,
+        min_trainers,
+        study_date,
+        now,
+        freeze_utc_hour,
+        umamoe_statistics_generator::readNewStatisticsTables(),
+    )
+}
+
+pub(super) fn publishAndLockForDateWithTables(
+    tx: &mut Transaction<'_>,
+    min_trainers: i64,
+    study_date: NaiveDate,
+    now: DateTime<Utc>,
+    freeze_utc_hour: u32,
+    use_new_tables: bool,
+) -> Result<DailyLogScoreStats> {
     let study_date_str = study_date.format("%Y-%m-%d").to_string();
     let now_iso = now.to_rfc3339();
     let freeze_hour_i32 = freeze_utc_hour as i32;
+    let log_scores_sql = if use_new_tables {
+        include_str!("log-scores-careers.sql")
+    } else {
+        include_str!("log-scores.sql")
+    };
     let scenario_rows = tx
         .query(
-            include_str!("log-scores.sql"),
+            log_scores_sql,
             &[&min_trainers, &study_date_str, &now_iso, &freeze_hour_i32],
         )
         .context("aggregating daily shared training log scores")?;
@@ -155,6 +205,16 @@ pub(super) fn publishAndLockForDate(
         return Ok(stats);
     }
 
+    let candidates_sql = if use_new_tables {
+        "SELECT run_id::text, rank_score::bigint, current_log_score, (log_score_locked_at IS NULL)
+         FROM careers
+         WHERE status = 'completed' AND rank_score > 0 AND scenario_id = $1"
+    } else {
+        "SELECT run_id::text, rank_score, current_log_score, (log_score_locked_at IS NULL)
+         FROM training_runs
+         WHERE status = 'completed' AND rank_score > 0 AND scenario_id = $1"
+    };
+
     for scenario_row in scenario_rows {
         let scenario_id: i32 = scenario_row.get(0);
         let sample_runs: i64 = scenario_row.get(1);
@@ -168,16 +228,9 @@ pub(super) fn publishAndLockForDate(
             continue;
         }
 
-        let candidates = tx
-            .query(
-                "SELECT run_id::text, rank_score, current_log_score, (log_score_locked_at IS NULL)
-                 FROM training_runs
-                 WHERE status = 'completed' AND rank_score > 0 AND scenario_id = $1",
-                &[&scenario_id],
-            )
-            .with_context(|| {
-                format!("scanning completed training runs for scenario {scenario_id}")
-            })?;
+        let candidates = tx.query(candidates_sql, &[&scenario_id]).with_context(|| {
+            format!("scanning completed training runs for scenario {scenario_id}")
+        })?;
 
         let mut run_ids: Vec<String> = Vec::new();
         let mut new_scores: Vec<i16> = Vec::new();

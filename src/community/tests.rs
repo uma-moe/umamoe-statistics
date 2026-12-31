@@ -40,8 +40,11 @@ fn createTables(tx: &mut Transaction<'_>) -> Result<()> {
             run_id text DEFAULT md5(random()::text || clock_timestamp()::text),
             account_id int, scenario_id int, run_mode text, region text, status text, sparks jsonb,
             rank_score bigint, visibility text, share_id text UNIQUE, card_id int, final_stats jsonb,
+            deck jsonb DEFAULT '[]'::jsonb, deck_limit_breaks smallint[],
+            talent_level smallint, final_skill_ids int[],
             trained_chara_id bigint, share_scope text, redact_trainer boolean DEFAULT false,
             has_turn_log boolean, turn_count int,
+            completed_at timestamptz DEFAULT now(),
             historical_log_score smallint, historical_log_score_runs int,
             current_log_score smallint, log_score_locked_at timestamptz
         );
@@ -51,6 +54,26 @@ fn createTables(tx: &mut Transaction<'_>) -> Result<()> {
         );
         CREATE TEMP TABLE race_replays(
             account_id int, race_kind text, cm_id int, owner_overview jsonb
+        );
+        CREATE TEMP TABLE careers(
+            run_id text DEFAULT md5(random()::text || clock_timestamp()::text),
+            account_id int, scenario_id int, run_mode text, region text, status text,
+            rank_score int, visibility text, share_id text UNIQUE, card_id int,
+            speed smallint, stamina smallint, power smallint, guts smallint, wit smallint,
+            deck_card_ids int[] DEFAULT '{}', deck_limit_breaks smallint[],
+            talent_level smallint, final_skill_ids int[],
+            blue_type text, blue_stars smallint, pink_type text, pink_stars smallint,
+            green_stars smallint, white_count smallint, sparks_3star smallint,
+            extra jsonb,
+            trained_chara_id bigint, share_scope text, redact_trainer boolean DEFAULT false,
+            has_turn_log boolean, turn_count smallint,
+            completed_at timestamptz DEFAULT now(),
+            historical_log_score smallint, historical_log_score_runs int,
+            current_log_score smallint, log_score_locked_at timestamptz
+        );
+        CREATE TEMP TABLE races(
+            account_id int, race_kind text, cm_id int,
+            has_overview boolean DEFAULT false, won boolean
         );
         CREATE TEMP TABLE trainer_inventory_sync(account_id int, region text);
         CREATE TEMP TABLE trainer_loh_results(account_id int, region text, heroes_id int);
@@ -401,6 +424,162 @@ fn cmScoresSeparateRegionsAndCountLegacyResultsAsGlobal() -> Result<()> {
     });
     let both = snapshot(&mut tx, "cm-scores-v1")?;
     assert_eq!(both["events"], json!([global, jp]));
+
+    tx.rollback()?;
+    Ok(())
+}
+
+#[test]
+fn newStatisticsSqlFilesReadCareersAndRacesWithoutLegacyTableReads() {
+    for (name, sql) in [
+        (
+            "log-scores-careers.sql",
+            include_str!("log-scores-careers.sql"),
+        ),
+        (
+            "public-runs-careers.sql",
+            include_str!("public-runs-careers.sql"),
+        ),
+        (
+            "benchmarks-careers.sql",
+            include_str!("benchmarks-careers.sql"),
+        ),
+        (
+            "run-rankings-careers.sql",
+            include_str!("run-rankings-careers.sql"),
+        ),
+        ("training-careers.sql", include_str!("training-careers.sql")),
+        ("cm-scores-races.sql", include_str!("cm-scores-races.sql")),
+        (
+            "competition-events-races.sql",
+            include_str!("competition-events-races.sql"),
+        ),
+    ] {
+        assert!(
+            !sql.contains("training_runs") && !sql.contains("race_replays"),
+            "{name} must not reference training_runs or race_replays"
+        );
+    }
+
+    assert!(include_str!("training-careers.sql").contains("blue_stars::text"));
+    assert!(include_str!("training-careers.sql").contains("pink_stars::text"));
+    assert!(include_str!("cm-scores-races.sql").contains("r.won IS TRUE"));
+    assert!(include_str!("cm-scores-races.sql").contains("r.has_overview"));
+    assert!(include_str!("competition-events-races.sql").contains("FROM races"));
+    assert!(include_str!("competition-events-races.sql").contains("FROM careers"));
+    assert!(include_str!("run-rankings-careers.sql").contains("final_stats"));
+    assert!(include_str!("run-rankings-careers.sql").contains("to_jsonb(r.deck_card_ids)"));
+    assert!(include_str!("log-scores-careers.sql").contains("ORDER BY r.rank_score::bigint"));
+}
+
+#[test]
+#[ignore = "requires STATISTICS_TEST_DATABASE_URL on localhost"]
+fn newTablesProduceIdenticalSnapshotsAsLegacyTables() -> Result<()> {
+    let mut db = localDatabase()?;
+    let mut tx = db.transaction()?;
+    createTables(&mut tx)?;
+    tx.batch_execute(r#"
+        CREATE TEMP TABLE trainer(account_id int PRIMARY KEY, name text);
+        CREATE TEMP TABLE trainer_cm_event_summary(account_id int, region text, cm_id int);
+        CREATE TEMP TABLE companion_public_best_runs(
+            scope_region varchar(16), run_mode varchar(16), scope_scenario_id int, account_id int,
+            position bigint, total bigint, claimed boolean, trainer_name text,
+            run_id text, card_id int, scenario_id int, region text, score bigint, share_id text,
+            full_log boolean, turn_count int, completed_at timestamptz, final_stats jsonb, deck jsonb,
+            talent_level smallint, final_skill_ids int[],
+            historical_log_score smallint, historical_log_score_runs int,
+            current_log_score smallint, log_score_locked_at timestamptz, refreshed_at timestamptz,
+            PRIMARY KEY (scope_region, run_mode, scope_scenario_id, account_id)
+        );
+        INSERT INTO linked_accounts SELECT n, 'verified' FROM generate_series(1, 10) n;
+        INSERT INTO trainer SELECT n, 'Trainer' || n FROM generate_series(1, 10) n;
+        INSERT INTO training_runs (
+            run_id, account_id, scenario_id, run_mode, region, status, sparks,
+            rank_score, visibility, share_id, card_id, final_stats, deck,
+            deck_limit_breaks, talent_level, final_skill_ids,
+            trained_chara_id, share_scope, has_turn_log, turn_count, completed_at
+        )
+        SELECT 'run-' || n, n, 5, 'manual', 'global', 'completed',
+               '{"blue_stars":3,"pink_stars":2}'::jsonb, 10000 + n * 100, 'public',
+               'share-' || n, 101101,
+               jsonb_build_object('speed', 1200, 'stamina', 900, 'power', 1000, 'guts', 500, 'wit', 800),
+               '[30028, 30037]'::jsonb, ARRAY[4, 3]::smallint[], 5, ARRAY[100011],
+               42, 'full_replay', TRUE, 72, '2026-12-05T00:00:00Z'::timestamptz
+        FROM generate_series(1, 10) n;
+        INSERT INTO careers (
+            run_id, account_id, scenario_id, run_mode, region, status,
+            rank_score, visibility, share_id, card_id,
+            speed, stamina, power, guts, wit, deck_card_ids,
+            deck_limit_breaks, talent_level, final_skill_ids,
+            blue_stars, pink_stars, trained_chara_id, share_scope, has_turn_log, turn_count, completed_at
+        )
+        SELECT 'run-' || n, n, 5, 'manual', 'global', 'completed',
+               10000 + n * 100, 'public', 'share-' || n, 101101,
+               1200, 900, 1000, 500, 800, ARRAY[30028, 30037],
+               ARRAY[4, 3]::smallint[], 5, ARRAY[100011],
+               3, 2, 42, 'full_replay', TRUE, 72, '2026-12-05T00:00:00Z'::timestamptz
+        FROM generate_series(1, 10) n;
+        INSERT INTO veteran_characters
+            SELECT n, 42, 101101, 5, 10000 + n * 100, '[{"skill_id":100011}]'::jsonb
+            FROM generate_series(1, 10) n;
+        INSERT INTO race_replays
+            SELECT n, 'cm', 9, jsonb_build_object('won', n <= 6)
+            FROM generate_series(1, 10) n;
+        INSERT INTO races
+            SELECT n, 'cm', 9, TRUE, (n <= 6)
+            FROM generate_series(1, 10) n;
+    "#)?;
+
+    publishWithTables(&mut tx, true, false)?;
+    let legacy_training = snapshot(&mut tx, "training-v1")?;
+    let legacy_log_scores = snapshot(&mut tx, "log-scores-v1")?;
+    let legacy_cm_scores = snapshot(&mut tx, "cm-scores-v1")?;
+    let legacy_benchmarks = snapshot(&mut tx, "training-benchmarks-v1:global:manual")?;
+    let legacy_events = snapshot(&mut tx, "competition-events-v1")?;
+    let legacy_best_runs: Vec<(String, String, i32, i32, i64, i64, Value, Value)> = tx
+        .query(
+            "SELECT scope_region, run_mode, scope_scenario_id, account_id, position, score, final_stats, deck
+             FROM companion_public_best_runs
+             ORDER BY scope_region, run_mode, scope_scenario_id, account_id",
+            &[],
+        )?
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6), r.get(7)))
+        .collect();
+
+    tx.batch_execute("DELETE FROM community_stat_snapshots; DELETE FROM companion_public_best_runs; UPDATE training_runs SET historical_log_score = NULL, historical_log_score_runs = NULL, current_log_score = NULL, log_score_locked_at = NULL;")?;
+
+    publishWithTables(&mut tx, true, true)?;
+    assert_eq!(snapshot(&mut tx, "training-v1")?, legacy_training);
+    assert_eq!(snapshot(&mut tx, "cm-scores-v1")?, legacy_cm_scores);
+    assert_eq!(
+        snapshot(&mut tx, "training-benchmarks-v1:global:manual")?,
+        legacy_benchmarks
+    );
+    assert_eq!(snapshot(&mut tx, "competition-events-v1")?, legacy_events);
+    assert_eq!(
+        snapshot(&mut tx, "log-scores-v1")?["scenarios"],
+        legacy_log_scores["scenarios"]
+    );
+    let new_best_runs: Vec<(String, String, i32, i32, i64, i64, Value, Value)> = tx
+        .query(
+            "SELECT scope_region, run_mode, scope_scenario_id, account_id, position, score, final_stats, deck
+             FROM companion_public_best_runs
+             ORDER BY scope_region, run_mode, scope_scenario_id, account_id",
+            &[],
+        )?
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6), r.get(7)))
+        .collect();
+    assert_eq!(new_best_runs, legacy_best_runs);
+
+    let locked_count: i64 = tx
+        .query_one(
+            "SELECT COUNT(*) FROM training_runs WHERE log_score_locked_at IS NOT NULL",
+            &[],
+        )?
+        .get(0);
+    assert_eq!(locked_count, 10);
 
     tx.rollback()?;
     Ok(())

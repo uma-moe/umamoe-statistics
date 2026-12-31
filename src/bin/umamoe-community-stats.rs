@@ -92,11 +92,28 @@ fn publish(
     tx: &mut Transaction<'_>,
     force_log_scores: bool,
 ) -> Result<log_scores::DailyLogScoreStats> {
+    publishWithTables(
+        tx,
+        force_log_scores,
+        umamoe_statistics_generator::readNewStatisticsTables(),
+    )
+}
+
+fn publishWithTables(
+    tx: &mut Transaction<'_>,
+    force_log_scores: bool,
+    use_new_tables: bool,
+) -> Result<log_scores::DailyLogScoreStats> {
     tx.execute(include_str!("../community/pulls.sql"), &[&MIN_TRAINERS])
         .context("aggregating pulls")?;
-    tx.execute(include_str!("../community/training.sql"), &[&MIN_TRAINERS])
+    let training_sql = if use_new_tables {
+        include_str!("../community/training-careers.sql")
+    } else {
+        include_str!("../community/training.sql")
+    };
+    tx.execute(training_sql, &[&MIN_TRAINERS])
         .context("aggregating training sparks")?;
-    publishReports(tx, force_log_scores)
+    publishReportsWithTables(tx, force_log_scores, use_new_tables)
 }
 
 fn tableExists(tx: &mut Transaction<'_>, name: &str) -> Result<bool> {
@@ -104,7 +121,10 @@ fn tableExists(tx: &mut Transaction<'_>, name: &str) -> Result<bool> {
     Ok(row.get(0))
 }
 
-fn publishExtendedSnapshots(tx: &mut Transaction<'_>) -> Result<()> {
+fn publishExtendedSnapshotsWithTables(
+    tx: &mut Transaction<'_>,
+    use_new_tables: bool,
+) -> Result<()> {
     if tableExists(tx, "trainer_achievements")?
         && tableExists(tx, "trainer_trainees")?
         && tableExists(tx, "trainer_support_roster")?
@@ -115,13 +135,23 @@ fn publishExtendedSnapshots(tx: &mut Transaction<'_>) -> Result<()> {
         )
         .context("aggregating companion ownership populations")?;
     }
+    let has_replay_tables = if use_new_tables {
+        tableExists(tx, "races")? && tableExists(tx, "careers")?
+    } else {
+        tableExists(tx, "race_replays")?
+    };
     if tableExists(tx, "trainer_cm_event_summary")?
         && tableExists(tx, "trainer_loh_results")?
-        && tableExists(tx, "race_replays")?
+        && has_replay_tables
         && tableExists(tx, "trainer_inventory_sync")?
         && tableExists(tx, "trainer_play_rewards")?
     {
-        tx.execute(include_str!("../community/competition-events.sql"), &[])
+        let competition_events_sql = if use_new_tables {
+            include_str!("../community/competition-events-races.sql")
+        } else {
+            include_str!("../community/competition-events.sql")
+        };
+        tx.execute(competition_events_sql, &[])
             .context("aggregating public competition events")?;
     }
     if tableExists(tx, "trainer_award_summary")? && tableExists(tx, "companion_award_rankings")? {
@@ -129,7 +159,12 @@ fn publishExtendedSnapshots(tx: &mut Transaction<'_>) -> Result<()> {
             .context("refreshing precomputed award rankings")?;
     }
     if tableExists(tx, "companion_public_best_runs")? {
-        tx.execute(include_str!("../community/run-rankings.sql"), &[])
+        let run_rankings_sql = if use_new_tables {
+            include_str!("../community/run-rankings-careers.sql")
+        } else {
+            include_str!("../community/run-rankings.sql")
+        };
+        tx.execute(run_rankings_sql, &[])
             .context("refreshing precomputed run rankings")?;
     }
     Ok(())
@@ -139,17 +174,35 @@ fn publishReports(
     tx: &mut Transaction<'_>,
     force_log_scores: bool,
 ) -> Result<log_scores::DailyLogScoreStats> {
-    let log_stats = log_scores::publishAndLockIfDue(
+    publishReportsWithTables(
+        tx,
+        force_log_scores,
+        umamoe_statistics_generator::readNewStatisticsTables(),
+    )
+}
+
+fn publishReportsWithTables(
+    tx: &mut Transaction<'_>,
+    force_log_scores: bool,
+    use_new_tables: bool,
+) -> Result<log_scores::DailyLogScoreStats> {
+    let log_stats = log_scores::publishAndLockIfDueWithTables(
         tx,
         MIN_TRAINERS,
         force_log_scores,
         Utc::now(),
         log_scores::freezeUtcHour(),
+        use_new_tables,
     )?;
-    benchmarks::publish(tx)?;
-    tx.execute(include_str!("../community/cm-scores.sql"), &[&MIN_TRAINERS])
+    benchmarks::publishWithTables(tx, use_new_tables)?;
+    let cm_scores_sql = if use_new_tables {
+        include_str!("../community/cm-scores-races.sql")
+    } else {
+        include_str!("../community/cm-scores.sql")
+    };
+    tx.execute(cm_scores_sql, &[&MIN_TRAINERS])
         .context("aggregating Champions Meeting win rates")?;
-    publishExtendedSnapshots(tx)?;
+    publishExtendedSnapshotsWithTables(tx, use_new_tables)?;
     Ok(log_stats)
 }
 
