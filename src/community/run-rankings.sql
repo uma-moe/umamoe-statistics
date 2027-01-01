@@ -6,12 +6,25 @@ WITH eligible_runs AS (
         r.scenario_id,
         r.region,
         r.run_mode,
-        r.rank_score AS score,
+        r.rank_score::bigint AS score,
         r.share_id,
         r.turn_count,
         r.completed_at,
-        r.final_stats,
-        r.deck,
+        COALESCE(
+            r.extra->'final_stats',
+            CASE
+                WHEN r.speed IS NOT NULL OR r.stamina IS NOT NULL OR r.power IS NOT NULL
+                     OR r.guts IS NOT NULL OR r.wit IS NOT NULL
+                THEN jsonb_strip_nulls(jsonb_build_object(
+                    'speed', r.speed,
+                    'stamina', r.stamina,
+                    'power', r.power,
+                    'guts', r.guts,
+                    'wit', r.wit
+                ))
+            END
+        ) AS final_stats,
+        COALESCE(r.extra->'deck', to_jsonb(r.deck_card_ids)) AS deck,
         r.deck_limit_breaks,
         r.talent_level,
         r.final_skill_ids,
@@ -33,7 +46,7 @@ WITH eligible_runs AS (
             AND r.run_mode = 'manual'
         ) AS full_log,
         NOT COALESCE('veterans' = ANY(p.hidden_sections), FALSE) AS veteran_visible
-    FROM training_runs r
+    FROM careers r
     LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
     LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
     WHERE r.status = 'completed'

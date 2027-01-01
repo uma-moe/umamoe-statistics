@@ -14,11 +14,11 @@ fn benchmarksUseEachRunsStatsAndFinalBuildWithinTheSameScope() -> Result<()> {
     tx.batch_execute(r#"
         INSERT INTO linked_accounts SELECT n, 'verified' FROM generate_series(1,10) n;
         INSERT INTO linked_accounts VALUES (1, 'verified');
-        INSERT INTO training_runs (account_id, scenario_id, card_id, run_mode, region, status,
-            rank_score, visibility, share_id, final_stats, trained_chara_id, share_scope, has_turn_log, turn_count)
+        INSERT INTO careers (account_id, scenario_id, card_id, run_mode, region, status,
+            rank_score, visibility, share_id, speed, stamina, power, guts, wit,
+            trained_chara_id, share_scope, has_turn_log, turn_count)
             SELECT n, 5, 101101, 'manual', 'global', 'completed', 9900 + 100*n, 'public', 'manual-' || n,
-                jsonb_build_object('speed',1200 + 100*n, 'stamina',1100 - 100*n, 'power',700,
-                                   'guts',0, CASE WHEN n > 5 THEN 'wiz' ELSE 'wit' END, 900+n),
+                1200 + 100*n, 1100 - 100*n, 700, 0, 900 + n,
                 42, 'full_replay', TRUE, 72
             FROM generate_series(1,10) n;
         INSERT INTO veteran_characters
@@ -28,14 +28,15 @@ fn benchmarksUseEachRunsStatsAndFinalBuildWithinTheSameScope() -> Result<()> {
                 WHEN n < 8 THEN '[{"skill_id":100011},{"skill_id":900011},{"skill_id":200012}]'::jsonb
                 ELSE '[{"skill_id":200014},{"skill_id":200012}]'::jsonb
             END FROM generate_series(1,10) n;
-        INSERT INTO training_runs (account_id, scenario_id, card_id, run_mode, region, status,
-            rank_score, visibility, share_id, final_stats, trained_chara_id, share_scope, has_turn_log, turn_count)
+        INSERT INTO careers (account_id, scenario_id, card_id, run_mode, region, status,
+            rank_score, visibility, share_id, speed, stamina, power, guts, wit,
+            trained_chara_id, share_scope, has_turn_log, turn_count)
             SELECT n, 5, 101101, 'independent', 'jp', 'completed', 2000, 'public', 'independent-' || n,
-                   '[100,200,300,400,500]'::jsonb, 42, 'summary_only', FALSE, 0
+                   100, 200, 300, 400, 500, 42, 'summary_only', FALSE, 0
             FROM generate_series(1,10) n;
-        INSERT INTO training_runs (account_id, scenario_id, card_id, run_mode, region, status,
-            rank_score, visibility, share_id, final_stats)
-            VALUES (1,5,101102,'manual','global','completed',15000,'public','extra','[999,999,999,999]');
+        INSERT INTO careers (account_id, scenario_id, card_id, run_mode, region, status,
+            rank_score, visibility, share_id, speed, stamina, power, guts, wit)
+            VALUES (1,5,101102,'manual','global','completed',15000,'public','extra',999,999,999,999,NULL);
     "#)?;
 
     publish(&mut tx, false)?;
@@ -92,11 +93,11 @@ fn benchmarkSamplesRequireTenDistinctTrainersPerMetric() -> Result<()> {
         INSERT INTO linked_accounts SELECT n, 'verified' FROM generate_series(1,18) n;
         INSERT INTO linked_accounts VALUES (19, 'pending');
         INSERT INTO user_privacy_settings VALUES (11, FALSE, '{veterans}');
-        INSERT INTO training_runs (account_id, scenario_id, card_id, run_mode, region, status,
-            rank_score, visibility, share_id, final_stats, trained_chara_id, share_scope,
-            has_turn_log, turn_count, redact_trainer)
+        INSERT INTO careers (account_id, scenario_id, card_id, run_mode, region, status,
+            rank_score, visibility, share_id, speed, stamina, power, guts, wit,
+            trained_chara_id, share_scope, has_turn_log, turn_count, redact_trainer)
             SELECT n, 5, 101101, 'manual', 'global', 'completed', 10000, 'public', 'manual-' || n,
-                CASE WHEN n < 10 THEN '[1,2,3,4,5]'::jsonb ELSE '[1,2,3,4,"5"]'::jsonb END,
+                1, 2, 3, 4, CASE WHEN n < 10 THEN 5 WHEN n = 10 THEN NULL ELSE -1 END,
                 42, CASE WHEN n = 12 THEN 'summary_only' ELSE 'full_replay' END,
                 n <> 13, 72, n = 14
             FROM generate_series(1,19) n;
@@ -105,12 +106,13 @@ fn benchmarkSamplesRequireTenDistinctTrainersPerMetric() -> Result<()> {
                    CASE WHEN n = 16 THEN 6 ELSE 5 END, CASE WHEN n = 17 THEN 1234 ELSE 10000 END,
                    CASE WHEN n = 10 THEN '[{"skill_id":777777}]'::jsonb ELSE '[{"skill_id":900011}]'::jsonb END
             FROM generate_series(1,19) n WHERE n <> 18;
-        INSERT INTO training_runs (account_id, scenario_id, run_mode, region, status, sparks,
-            rank_score, visibility, share_id, card_id, final_stats, trained_chara_id, share_scope,
-            redact_trainer, has_turn_log, turn_count)
-            SELECT account_id, scenario_id, run_mode, region, status, sparks,
-            rank_score, visibility, 'repeat', card_id, final_stats, trained_chara_id, share_scope,
-            redact_trainer, has_turn_log, turn_count FROM training_runs WHERE account_id = 1;
+        INSERT INTO careers (account_id, scenario_id, run_mode, region, status, blue_stars, pink_stars,
+            rank_score, visibility, share_id, card_id, speed, stamina, power, guts, wit,
+            trained_chara_id, share_scope, redact_trainer, has_turn_log, turn_count)
+            SELECT account_id, scenario_id, run_mode, region, status, blue_stars, pink_stars,
+            rank_score, visibility, 'repeat', card_id, speed, stamina, power, guts, wit,
+            trained_chara_id, share_scope, redact_trainer, has_turn_log, turn_count
+            FROM careers WHERE account_id = 1;
     "#)?;
 
     publish(&mut tx, false)?;
@@ -133,10 +135,7 @@ fn benchmarkSamplesRequireTenDistinctTrainersPerMetric() -> Result<()> {
         assert!(below[0][metric].is_null(), "{metric} should be withheld");
     }
 
-    tx.execute(
-        "UPDATE training_runs SET final_stats = '[1,2,3,4,5]' WHERE account_id = 10",
-        &[],
-    )?;
+    tx.execute("UPDATE careers SET wit = 5 WHERE account_id = 10", &[])?;
     publish(&mut tx, false)?;
     let enough_stats = snapshot(&mut tx, MANUAL)?;
     assert_eq!(enough_stats[0]["stat_samples"], 11);

@@ -1,7 +1,7 @@
 WITH public_runs AS (
     SELECT r.*,
            NOT COALESCE('veterans' = ANY(privacy.hidden_sections), FALSE) AS visible_veterans
-    FROM training_runs r
+    FROM careers r
     LEFT JOIN companion_sync_prefs prefs USING (account_id)
     LEFT JOIN user_privacy_settings privacy USING (account_id)
     WHERE r.status = 'completed' AND r.rank_score > 0 AND r.scenario_id > 0
