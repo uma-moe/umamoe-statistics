@@ -1,22 +1,23 @@
 , samples AS (
     SELECT r.region, r.run_mode, r.scenario_id, r.card_id, r.account_id, r.rank_score,
-           r.sparks->>'blue_stars' AS blue, r.sparks->>'pink_stars' AS pink,
-           stats.final_stats, stats.total, priced.cost
+           r.blue_stars::text AS blue, r.pink_stars::text AS pink,
+           CASE
+               WHEN r.speed IS NOT NULL AND r.stamina IS NOT NULL AND r.power IS NOT NULL
+                    AND r.guts IS NOT NULL AND r.wit IS NOT NULL
+                    AND r.speed >= 0 AND r.stamina >= 0 AND r.power >= 0
+                    AND r.guts >= 0 AND r.wit >= 0
+               THEN ARRAY[r.speed::integer, r.stamina::integer, r.power::integer, r.guts::integer, r.wit::integer]
+           END AS final_stats,
+           CASE
+               WHEN r.speed IS NOT NULL AND r.stamina IS NOT NULL AND r.power IS NOT NULL
+                    AND r.guts IS NOT NULL AND r.wit IS NOT NULL
+                    AND r.speed >= 0 AND r.stamina >= 0 AND r.power >= 0
+                    AND r.guts >= 0 AND r.wit >= 0
+               THEN (r.speed::integer + r.stamina::integer + r.power::integer + r.guts::integer + r.wit::integer)::bigint
+           END AS total,
+           priced.cost
     FROM public_runs r
     LEFT JOIN unnest($2::text[], $3::integer[]) AS priced(run_key, cost) ON priced.run_key = r.run_id::text
-    -- Accept complete numeric builds in both the current and legacy layouts.
-    LEFT JOIN LATERAL (
-        SELECT array_agg(value::integer ORDER BY pos) AS final_stats, sum(value::integer) AS total
-        FROM (VALUES
-            (1, COALESCE(r.final_stats->'speed', r.final_stats->0)),
-            (2, COALESCE(r.final_stats->'stamina', r.final_stats->1)),
-            (3, COALESCE(r.final_stats->'power', r.final_stats->2)),
-            (4, COALESCE(r.final_stats->'guts', r.final_stats->3)),
-            (5, COALESCE(NULLIF(r.final_stats->'wit', 'null'::jsonb), r.final_stats->'wiz', r.final_stats->4))
-        ) AS fields(pos, value)
-        WHERE value::text ~ '^[0-9]{1,5}$'
-        HAVING count(*) = 5
-    ) stats ON TRUE
 ), distributions AS (
     SELECT region, run_mode, scenario_id, card_id,
            count(DISTINCT account_id) AS trainers, count(*) AS runs,

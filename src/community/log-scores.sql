@@ -2,8 +2,8 @@ WITH scores AS (
     SELECT r.scenario_id, count(*)::bigint AS sample_runs,
            percentile_disc(ARRAY(
                SELECT p::double precision / 100 FROM generate_series(0, 100) p ORDER BY p
-           )) WITHIN GROUP (ORDER BY r.rank_score) AS rating_cutoffs
-    FROM training_runs r
+           )) WITHIN GROUP (ORDER BY r.rank_score::bigint) AS rating_cutoffs
+    FROM careers r
     LEFT JOIN companion_sync_prefs prefs USING (account_id)
     LEFT JOIN user_privacy_settings privacy USING (account_id)
     WHERE r.status = 'completed' AND r.rank_score > 0 AND r.scenario_id > 0

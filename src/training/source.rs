@@ -165,71 +165,6 @@ impl ArchiveCache {
     }
 }
 
-pub fn loadRunsFromPostgresAndR2(
-    database_url: &str,
-    r2: Option<&R2Client>,
-    runs_bucket: &str,
-    card_types: &HashMap<u32, u32>,
-    limit: Option<i64>,
-    max_turn_fetches: usize,
-) -> Result<Vec<NormalizedTrainingRun>> {
-    loadRunsFromPostgresAndR2WithTables(
-        database_url,
-        r2,
-        runs_bucket,
-        card_types,
-        limit,
-        max_turn_fetches,
-        crate::readNewStatisticsTables(),
-    )
-}
-
-fn trainingRunsQuery(limit_clause: &str) -> String {
-    format!(
-        r#"
-        SELECT
-            tr.run_id::text,
-            tr.account_id,
-            CASE
-                WHEN tr.visibility = 'public' AND NOT tr.redact_trainer THEN t.name
-                ELSE NULL
-            END AS public_player_name,
-            CASE
-                WHEN tr.visibility <> 'private' THEN tr.run_id::text
-                ELSE NULL
-            END AS share_id,
-            tr.visibility,
-            COALESCE(tr.card_id, 0) AS card_id,
-            tr.scenario_id,
-            tr.region,
-            tr.run_mode,
-            tr.status,
-            tr.has_turn_log,
-            tr.turn_count,
-            COALESCE(tr.rank_score, 0) AS rank_score,
-            tr.luck_score,
-            tr.final_stats,
-            tr.deck,
-            tr.parents,
-            tr.sparks,
-            tr.summary_metrics,
-            tr.r2_key,
-            tr.r2_turns_prefix,
-            tr.r2_log_key,
-            tr.r2_archived_key,
-            tr.started_at,
-            COALESCE(tr.completed_at, tr.created_at) AS completed_at
-        FROM training_runs tr
-        LEFT JOIN companion_sync_prefs p ON p.account_id = tr.account_id
-        LEFT JOIN trainer t ON t.account_id = tr.account_id
-        WHERE tr.status = 'completed'
-          AND (COALESCE(p.allow_anon_aggregates, TRUE) = TRUE OR tr.visibility = 'public')
-        ORDER BY COALESCE(tr.completed_at, tr.created_at) DESC
-        {limit_clause}
-        "#
-    )
-}
-
 fn careersQuery(limit_clause: &str) -> String {
     format!(
         r#"
@@ -380,14 +315,13 @@ fn buildSparksFromCareers(
     }
 }
 
-pub fn loadRunsFromPostgresAndR2WithTables(
+pub fn loadRunsFromPostgresAndR2(
     database_url: &str,
     r2: Option<&R2Client>,
     runs_bucket: &str,
     card_types: &HashMap<u32, u32>,
     limit: Option<i64>,
     max_turn_fetches: usize,
-    use_new_tables: bool,
 ) -> Result<Vec<NormalizedTrainingRun>> {
     let mut client = Client::connect(database_url, NoTls)
         .context("connect PostgreSQL for training analytics")?;
@@ -396,186 +330,83 @@ pub fn loadRunsFromPostgresAndR2WithTables(
         .map(|n| format!("LIMIT {}", n.max(1)))
         .unwrap_or_default();
 
-    let query = if use_new_tables {
-        careersQuery(&limit_clause)
-    } else {
-        trainingRunsQuery(&limit_clause)
-    };
+    let query = careersQuery(&limit_clause);
 
-    let table_name = if use_new_tables {
-        "careers"
-    } else {
-        "training_runs"
-    };
     let rows = client
         .query(&query, &[])
-        .with_context(|| format!("query {table_name} for flywheel analytics"))?;
+        .context("query careers for flywheel analytics")?;
 
     info!(
         row_count = rows.len(),
-        table = table_name,
+        table = "careers",
         "loaded eligible runs from PostgreSQL"
     );
 
     struct PendingFetch {
         result_idx: usize,
         run_id: String,
-        r2_log_key: Option<String>,
-        r2_archived_key: Option<String>,
-        r2_turns_prefix: Option<String>,
-        r2_key: Option<String>,
-        summary_json: Value,
+        r2_log_key: String,
     }
 
     let mut results = Vec::with_capacity(rows.len());
     let mut pending_fetches: Vec<PendingFetch> = Vec::new();
 
-    if use_new_tables {
-        for row in rows {
-            let run_id: String = row.get(0);
-            let account_id: String = row.get(1);
-            let public_player_name: Option<String> = row.get(2);
-            let share_id: Option<String> = row.get(3);
-            let visibility: String = row.get(4);
-            let card_id: i32 = row.get(5);
-            let scenario_id: i32 = row.get(6);
-            let region: String = row.get(7);
-            let run_mode: String = row.get(8);
-            let status: String = row.get(9);
-            let has_turn_log: bool = row.get(10);
-            let turn_count: i32 = row.get(11);
-            let rank_score: i64 = row.get(12);
-            let luck_score: Option<f64> = row.get(13);
-            let speed: Option<i32> = row.get(14);
-            let stamina: Option<i32> = row.get(15);
-            let power: Option<i32> = row.get(16);
-            let guts: Option<i32> = row.get(17);
-            let wit: Option<i32> = row.get(18);
-            let deck_card_ids: Vec<i32> = row.get(19);
-            let deck_limit_breaks: Option<Vec<i16>> = row.get(20);
-            let blue_type: Option<String> = row.get(21);
-            let blue_stars: Option<i32> = row.get(22);
-            let pink_type: Option<String> = row.get(23);
-            let pink_stars: Option<i32> = row.get(24);
-            let green_stars: Option<i32> = row.get(25);
-            let white_count: Option<i32> = row.get(26);
-            let sparks_3star: Option<i32> = row.get(27);
-            let fans: i64 = row.get::<_, Option<i64>>(28).unwrap_or(0);
-            let races_run: i32 = row.get::<_, Option<i32>>(29).unwrap_or(0);
-            let unspent_sp: i32 = row.get::<_, Option<i32>>(30).unwrap_or(0);
-            let extra: Option<Value> = row.get(31);
-            let file_format: i32 = row.get(32);
-            let file_month: String = row.get(33);
-            let started_at: Option<DateTime<Utc>> = row.get(34);
-            let completed_at: DateTime<Utc> = row.get(35);
+    for row in rows {
+        let run_id: String = row.get(0);
+        let account_id: String = row.get(1);
+        let public_player_name: Option<String> = row.get(2);
+        let share_id: Option<String> = row.get(3);
+        let visibility: String = row.get(4);
+        let card_id: i32 = row.get(5);
+        let scenario_id: i32 = row.get(6);
+        let region: String = row.get(7);
+        let run_mode: String = row.get(8);
+        let status: String = row.get(9);
+        let has_turn_log: bool = row.get(10);
+        let turn_count: i32 = row.get(11);
+        let rank_score: i64 = row.get(12);
+        let luck_score: Option<f64> = row.get(13);
+        let speed: Option<i32> = row.get(14);
+        let stamina: Option<i32> = row.get(15);
+        let power: Option<i32> = row.get(16);
+        let guts: Option<i32> = row.get(17);
+        let wit: Option<i32> = row.get(18);
+        let deck_card_ids: Vec<i32> = row.get(19);
+        let deck_limit_breaks: Option<Vec<i16>> = row.get(20);
+        let blue_type: Option<String> = row.get(21);
+        let blue_stars: Option<i32> = row.get(22);
+        let pink_type: Option<String> = row.get(23);
+        let pink_stars: Option<i32> = row.get(24);
+        let green_stars: Option<i32> = row.get(25);
+        let white_count: Option<i32> = row.get(26);
+        let sparks_3star: Option<i32> = row.get(27);
+        let fans: i64 = row.get::<_, Option<i64>>(28).unwrap_or(0);
+        let races_run: i32 = row.get::<_, Option<i32>>(29).unwrap_or(0);
+        let unspent_sp: i32 = row.get::<_, Option<i32>>(30).unwrap_or(0);
+        let extra: Option<Value> = row.get(31);
+        let file_format: i32 = row.get(32);
+        let file_month: String = row.get(33);
+        let started_at: Option<DateTime<Utc>> = row.get(34);
+        let completed_at: DateTime<Utc> = row.get(35);
 
-            let deck =
-                buildDeckFromCareers(&deck_card_ids, deck_limit_breaks.as_deref(), extra.as_ref());
-            let stats = buildStatsFromCareers(speed, stamina, power, guts, wit, extra.as_ref());
-            let sparks = buildSparksFromCareers(
-                blue_type,
-                blue_stars.unwrap_or(0),
-                pink_type,
-                pink_stars.unwrap_or(0),
-                green_stars.unwrap_or(0),
-                white_count.unwrap_or(0),
-                sparks_3star,
-                extra.as_ref(),
-            );
-            let r2_log_key =
-                buildCareerLogKey(&account_id, &run_mode, &file_month, &run_id, file_format);
+        let deck =
+            buildDeckFromCareers(&deck_card_ids, deck_limit_breaks.as_deref(), extra.as_ref());
+        let stats = buildStatsFromCareers(speed, stamina, power, guts, wit, extra.as_ref());
+        let sparks = buildSparksFromCareers(
+            blue_type,
+            blue_stars.unwrap_or(0),
+            pink_type,
+            pink_stars.unwrap_or(0),
+            green_stars.unwrap_or(0),
+            white_count.unwrap_or(0),
+            sparks_3star,
+            extra.as_ref(),
+        );
+        let r2_log_key =
+            buildCareerLogKey(&account_id, &run_mode, &file_month, &run_id, file_format);
 
-            let result_idx = results.len();
-            if r2.is_some()
-                && has_turn_log
-                && run_mode == "manual"
-                && r2_log_key.is_some()
-                && pending_fetches.len() < max_turn_fetches
-            {
-                pending_fetches.push(PendingFetch {
-                    result_idx,
-                    run_id: run_id.clone(),
-                    r2_log_key,
-                    r2_archived_key: None,
-                    r2_turns_prefix: None,
-                    r2_key: None,
-                    summary_json: Value::Null,
-                });
-            }
-
-            results.push(NormalizedTrainingRun {
-                run_id,
-                account_hash: hashAccountId(&account_id),
-                public_player_name,
-                share_id,
-                visibility,
-                card_id,
-                scenario_id,
-                region,
-                run_mode,
-                status,
-                has_turn_log,
-                turn_count,
-                rank_score,
-                stats,
-                unspent_sp,
-                races_run,
-                fans,
-                deck,
-                parents: Vec::new(),
-                sparks,
-                luck_score,
-                started_at: started_at.map(|dt| dt.to_rfc3339()),
-                completed_at: completed_at.to_rfc3339(),
-                telemetry: None,
-            });
-        }
-    } else {
-        for row in rows {
-            let run_id: String = row.get(0);
-            let account_id: String = row.get(1);
-            let public_player_name: Option<String> = row.get(2);
-            let share_id: Option<String> = row.get(3);
-            let visibility: String = row.get(4);
-            let card_id: i32 = row.get(5);
-            let scenario_id: i32 = row.get(6);
-            let region: String = row.get(7);
-            let run_mode: String = row.get(8);
-            let status: String = row.get(9);
-            let has_turn_log: bool = row.get(10);
-            let turn_count: i32 = row.get(11);
-            let rank_score: i64 = row.get(12);
-            let luck_score: Option<f64> = row.get(13);
-            let final_stats_json: Value = row.get(14);
-            let deck_json: Value = row.get(15);
-            let parents_json: Value = row.get(16);
-            let sparks_json: Value = row.get(17);
-            let summary_json: Value = row.get(18);
-            let r2_key: Option<String> = row.get(19);
-            let r2_turns_prefix: Option<String> = row.get(20);
-            let r2_log_key: Option<String> = row.get(21);
-            let r2_archived_key: Option<String> = row.get(22);
-            let started_at: Option<DateTime<Utc>> = row.get(23);
-            let completed_at: DateTime<Utc> = row.get(24);
-
-            let mut deck = parseDeckJson(&deck_json);
-            // Enrich LB metadata and slot positions immediately from summary_metrics.career_static
-            enrichDeckFromStaticAndTurns(&mut deck, Some(&summary_json), &[]);
-            let stats = parseFinalStatsJson(&final_stats_json);
-            let parents = parseParentsJson(&parents_json);
-            let sparks = parseSparksJson(&sparks_json, &summary_json);
-            let unspent_sp = extractIntFromObjects(
-                &[&summary_json, &final_stats_json],
-                &["unspent_sp", "skill_points", "skill_point"],
-            );
-            let races_run = extractIntFromObjects(
-                &[&summary_json, &final_stats_json],
-                &["races_run", "total_races", "race_count"],
-            );
-            let fans =
-                extractI64FromObjects(&[&summary_json, &final_stats_json], &["fans", "fan_count"]);
-
-            let result_idx = results.len();
+        let result_idx = results.len();
+        if let Some(log_key) = r2_log_key {
             if r2.is_some()
                 && has_turn_log
                 && run_mode == "manual"
@@ -584,47 +415,41 @@ pub fn loadRunsFromPostgresAndR2WithTables(
                 pending_fetches.push(PendingFetch {
                     result_idx,
                     run_id: run_id.clone(),
-                    r2_log_key,
-                    r2_archived_key,
-                    r2_turns_prefix,
-                    r2_key,
-                    summary_json,
+                    r2_log_key: log_key,
                 });
             }
-
-            results.push(NormalizedTrainingRun {
-                run_id,
-                account_hash: hashAccountId(&account_id),
-                public_player_name,
-                share_id,
-                visibility,
-                card_id,
-                scenario_id,
-                region,
-                run_mode,
-                status,
-                has_turn_log,
-                turn_count,
-                rank_score,
-                stats,
-                unspent_sp,
-                races_run,
-                fans,
-                deck,
-                parents,
-                sparks,
-                luck_score,
-                started_at: started_at.map(|dt| dt.to_rfc3339()),
-                completed_at: completed_at.to_rfc3339(),
-                telemetry: None,
-            });
         }
+
+        results.push(NormalizedTrainingRun {
+            run_id,
+            account_hash: hashAccountId(&account_id),
+            public_player_name,
+            share_id,
+            visibility,
+            card_id,
+            scenario_id,
+            region,
+            run_mode,
+            status,
+            has_turn_log,
+            turn_count,
+            rank_score,
+            stats,
+            unspent_sp,
+            races_run,
+            fans,
+            deck,
+            parents: Vec::new(),
+            sparks,
+            luck_score,
+            started_at: started_at.map(|dt| dt.to_rfc3339()),
+            completed_at: completed_at.to_rfc3339(),
+            telemetry: None,
+        });
     }
 
-    // Group R2 turn fetches by archive key so every monthly .jsonl.gz is downloaded once with bounded RAM
     let mut fetched_turn_logs = 0usize;
     if let Some(r2_client) = r2 {
-        pending_fetches.sort_by(|a, b| a.r2_archived_key.cmp(&b.r2_archived_key));
         let mut archive_cache = ArchiveCache::new();
         for pending in pending_fetches {
             match fetchTurnDocsFromR2(
@@ -632,17 +457,15 @@ pub fn loadRunsFromPostgresAndR2WithTables(
                 runs_bucket,
                 &mut archive_cache,
                 &pending.run_id,
-                pending.r2_log_key.as_deref(),
-                pending.r2_archived_key.as_deref(),
-                pending.r2_turns_prefix.as_deref(),
-                pending.r2_key.as_deref(),
+                Some(pending.r2_log_key.as_str()),
+                None,
+                None,
+                None,
             ) {
                 Ok(turn_docs) if !turn_docs.is_empty() => {
                     fetched_turn_logs += 1;
                     let run = &mut results[pending.result_idx];
-                    let summary_ref =
-                        (!pending.summary_json.is_null()).then_some(&pending.summary_json);
-                    enrichDeckFromStaticAndTurns(&mut run.deck, summary_ref, &turn_docs);
+                    enrichDeckFromStaticAndTurns(&mut run.deck, None, &turn_docs);
                     let tel = parseTurnDocuments(&turn_docs, &run.deck, card_types);
                     if run.races_run == 0 {
                         run.races_run = tel.phases.iter().map(|p| p.races as i32).sum();
@@ -1796,13 +1619,8 @@ mod tests {
 
     #[test]
     fn careerPostgresQueryTargetsCareersTableAndColumns() {
-        let legacy = trainingRunsQuery("LIMIT 10");
-        assert!(legacy.contains("FROM training_runs tr"));
-        assert!(legacy.contains("LIMIT 10"));
-
         let careers = careersQuery("LIMIT 10");
         assert!(careers.contains("FROM careers c"));
-        assert!(!careers.contains("training_runs"));
         assert!(careers.contains("c.deck_card_ids"));
         assert!(careers.contains("c.deck_limit_breaks"));
         assert!(careers.contains("c.file_format::int"));

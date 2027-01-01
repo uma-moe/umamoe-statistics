@@ -2,12 +2,12 @@ WITH samples AS (
     SELECT r.scenario_id AS group_id, spark.metric, r.run_mode AS mode, r.region,
            count(*) AS attempts, count(*) FILTER (WHERE spark.stars = '3') AS hits,
            count(DISTINCT r.account_id) AS trainers
-    FROM training_runs r
+    FROM careers r
     LEFT JOIN companion_sync_prefs prefs USING (account_id)
     LEFT JOIN user_privacy_settings privacy USING (account_id)
     CROSS JOIN LATERAL (VALUES
-        ('blue', r.sparks->>'blue_stars'),
-        ('pink', r.sparks->>'pink_stars')
+        ('blue', r.blue_stars::text),
+        ('pink', r.pink_stars::text)
     ) AS spark(metric, stars)
     WHERE r.status = 'completed' AND spark.stars IN ('1', '2', '3')
       AND COALESCE(prefs.allow_anon_aggregates, TRUE)

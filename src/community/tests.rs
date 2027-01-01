@@ -36,24 +36,9 @@ fn createTables(tx: &mut Transaction<'_>) -> Result<()> {
             wins smallint NOT NULL, losses smallint NOT NULL, region text,
             PRIMARY KEY (account_id, cm_id, round_no)
         );
-        CREATE TEMP TABLE training_runs(
-            run_id text DEFAULT md5(random()::text || clock_timestamp()::text),
-            account_id int, scenario_id int, run_mode text, region text, status text, sparks jsonb,
-            rank_score bigint, visibility text, share_id text UNIQUE, card_id int, final_stats jsonb,
-            deck jsonb DEFAULT '[]'::jsonb, deck_limit_breaks smallint[],
-            talent_level smallint, final_skill_ids int[],
-            trained_chara_id bigint, share_scope text, redact_trainer boolean DEFAULT false,
-            has_turn_log boolean, turn_count int,
-            completed_at timestamptz DEFAULT now(),
-            historical_log_score smallint, historical_log_score_runs int,
-            current_log_score smallint, log_score_locked_at timestamptz
-        );
         CREATE TEMP TABLE veteran_characters(
             account_id int, trained_chara_id bigint, card_id int, scenario_id int, rank_score bigint,
             skill_array jsonb, PRIMARY KEY (account_id, trained_chara_id)
-        );
-        CREATE TEMP TABLE race_replays(
-            account_id int, race_kind text, cm_id int, owner_overview jsonb
         );
         CREATE TEMP TABLE careers(
             run_id text DEFAULT md5(random()::text || clock_timestamp()::text),
@@ -126,8 +111,8 @@ fn communitySnapshots() -> Result<()> {
             (1, 1, 'character', 3, now() - interval '720 hours 1 second', false),
             (10, 2, 'support', 3, now() - interval '60 days', true),
             (1, 3, 'support', 3, now(), true);
-        INSERT INTO training_runs (account_id, scenario_id, run_mode, region, status, sparks)
-            SELECT n, 4, 'ace', 'global', 'completed', '{"blue_stars":3}' FROM generate_series(1,13) n;
+        INSERT INTO careers (account_id, scenario_id, run_mode, region, status, blue_stars)
+            SELECT n, 4, 'ace', 'global', 'completed', 3 FROM generate_series(1,13) n;
     "#)?;
 
     publish(&mut tx, false)?;
@@ -185,15 +170,14 @@ fn communityLogScores() -> Result<()> {
         INSERT INTO user_privacy_settings VALUES
             (12, true, '{}'), (13, false, '{companion_summary}'), (14, false, '{leaderboards}');
 
-        -- 101 distinct scores with exactly ten eligible trainers across both regions and modes.
-        INSERT INTO training_runs (account_id, scenario_id, run_mode, region, status, rank_score, visibility, share_id)
+        INSERT INTO careers (account_id, scenario_id, run_mode, region, status, rank_score, visibility, share_id)
             SELECT (n - 1) % 10 + 1, 5,
                    CASE WHEN n <= 50 THEN 'manual' ELSE 'independent' END,
                    CASE WHEN n % 2 = 0 THEN 'jp' ELSE 'global' END,
                    'completed', n * 100, 'public',
                    CASE WHEN n = 51 THEN 'shared-51' ELSE NULL END
             FROM generate_series(1,101) n;
-        INSERT INTO training_runs (account_id, scenario_id, status, rank_score, visibility, share_id)
+        INSERT INTO careers (account_id, scenario_id, status, rank_score, visibility, share_id)
             SELECT n, 5, 'completed', 20000, 'public', NULL FROM generate_series(11,16) n
             UNION ALL
             SELECT n, 3, 'completed', 1000, 'public', NULL FROM generate_series(1,10) n
@@ -201,7 +185,7 @@ fn communityLogScores() -> Result<()> {
             SELECT n % 9 + 1, 7, 'completed', 1000, 'public', NULL FROM generate_series(1,90) n
             UNION ALL
             SELECT n, 0, 'completed', 1000, 'public', NULL FROM generate_series(1,10) n;
-        INSERT INTO training_runs (account_id, scenario_id, status, rank_score, visibility, share_id) VALUES
+        INSERT INTO careers (account_id, scenario_id, status, rank_score, visibility, share_id) VALUES
             (1, 5, 'completed', 20000, 'private', 'private'),
             (1, 5, 'completed', 20000, 'unlisted', 'unlisted'),
             (1, 5, 'running', 20000, 'public', NULL),
@@ -245,7 +229,7 @@ fn communityLogScores() -> Result<()> {
 
     let mid_row = tx.query_one(
         "SELECT historical_log_score, current_log_score, historical_log_score_runs, log_score_locked_at IS NOT NULL
-         FROM training_runs WHERE share_id = 'shared-51'",
+         FROM careers WHERE share_id = 'shared-51'",
         &[],
     )?;
     assert_eq!(mid_row.get::<_, Option<i16>>(0), Some(50));
@@ -254,7 +238,7 @@ fn communityLogScores() -> Result<()> {
     assert!(mid_row.get::<_, bool>(3));
 
     tx.batch_execute(
-        "INSERT INTO training_runs (account_id, scenario_id, run_mode, region, status, rank_score, visibility, share_id)
+        "INSERT INTO careers (account_id, scenario_id, run_mode, region, status, rank_score, visibility, share_id)
          SELECT (n - 1) % 10 + 1, 5, 'manual', 'global', 'completed', 20000 + n * 100, 'public', 'day2-' || n
          FROM generate_series(1, 100) n;",
     )?;
@@ -264,7 +248,7 @@ fn communityLogScores() -> Result<()> {
     assert!(day2_stats.locked >= 100);
     let shifted_row = tx.query_one(
         "SELECT historical_log_score, current_log_score, historical_log_score_runs
-         FROM training_runs WHERE share_id = 'shared-51'",
+         FROM careers WHERE share_id = 'shared-51'",
         &[],
     )?;
     assert_eq!(shifted_row.get::<_, Option<i16>>(0), Some(50));
@@ -430,51 +414,29 @@ fn cmScoresSeparateRegionsAndCountLegacyResultsAsGlobal() -> Result<()> {
 }
 
 #[test]
-fn newStatisticsSqlFilesReadCareersAndRacesWithoutLegacyTableReads() {
-    for (name, sql) in [
-        (
-            "log-scores-careers.sql",
-            include_str!("log-scores-careers.sql"),
-        ),
-        (
-            "public-runs-careers.sql",
-            include_str!("public-runs-careers.sql"),
-        ),
-        (
-            "benchmarks-careers.sql",
-            include_str!("benchmarks-careers.sql"),
-        ),
-        (
-            "run-rankings-careers.sql",
-            include_str!("run-rankings-careers.sql"),
-        ),
-        ("training-careers.sql", include_str!("training-careers.sql")),
-        ("cm-scores-races.sql", include_str!("cm-scores-races.sql")),
-        (
-            "competition-events-races.sql",
-            include_str!("competition-events-races.sql"),
-        ),
-    ] {
-        assert!(
-            !sql.contains("training_runs") && !sql.contains("race_replays"),
-            "{name} must not reference training_runs or race_replays"
-        );
-    }
-
-    assert!(include_str!("training-careers.sql").contains("blue_stars::text"));
-    assert!(include_str!("training-careers.sql").contains("pink_stars::text"));
-    assert!(include_str!("cm-scores-races.sql").contains("r.won IS TRUE"));
-    assert!(include_str!("cm-scores-races.sql").contains("r.has_overview"));
-    assert!(include_str!("competition-events-races.sql").contains("FROM races"));
-    assert!(include_str!("competition-events-races.sql").contains("FROM careers"));
-    assert!(include_str!("run-rankings-careers.sql").contains("final_stats"));
-    assert!(include_str!("run-rankings-careers.sql").contains("to_jsonb(r.deck_card_ids)"));
-    assert!(include_str!("log-scores-careers.sql").contains("ORDER BY r.rank_score::bigint"));
+fn communitySqlFilesReadCareersAndRaces() {
+    assert!(include_str!("log-scores.sql").contains("FROM careers"));
+    assert!(include_str!("log-scores.sql").contains("ORDER BY r.rank_score::bigint"));
+    assert!(include_str!("public-runs.sql").contains("FROM careers"));
+    assert!(include_str!("benchmarks.sql").contains("r.blue_stars::text"));
+    assert!(include_str!("benchmarks.sql").contains("r.pink_stars::text"));
+    assert!(include_str!("run-rankings.sql").contains("FROM careers"));
+    assert!(include_str!("run-rankings.sql").contains("final_stats"));
+    assert!(include_str!("run-rankings.sql").contains("to_jsonb(r.deck_card_ids)"));
+    assert!(include_str!("training.sql").contains("FROM careers"));
+    assert!(include_str!("training.sql").contains("blue_stars::text"));
+    assert!(include_str!("training.sql").contains("pink_stars::text"));
+    assert!(include_str!("cm-scores.sql").contains("FROM races"));
+    assert!(include_str!("cm-scores.sql").contains("FROM careers"));
+    assert!(include_str!("cm-scores.sql").contains("r.won IS TRUE"));
+    assert!(include_str!("cm-scores.sql").contains("r.has_overview"));
+    assert!(include_str!("competition-events.sql").contains("FROM races"));
+    assert!(include_str!("competition-events.sql").contains("FROM careers"));
 }
 
 #[test]
 #[ignore = "requires STATISTICS_TEST_DATABASE_URL on localhost"]
-fn newTablesProduceIdenticalSnapshotsAsLegacyTables() -> Result<()> {
+fn communityPublishesAllSnapshotsAndLocksCareersLogScores() -> Result<()> {
     let mut db = localDatabase()?;
     let mut tx = db.transaction()?;
     createTables(&mut tx)?;
@@ -493,19 +455,6 @@ fn newTablesProduceIdenticalSnapshotsAsLegacyTables() -> Result<()> {
         );
         INSERT INTO linked_accounts SELECT n, 'verified' FROM generate_series(1, 10) n;
         INSERT INTO trainer SELECT n, 'Trainer' || n FROM generate_series(1, 10) n;
-        INSERT INTO training_runs (
-            run_id, account_id, scenario_id, run_mode, region, status, sparks,
-            rank_score, visibility, share_id, card_id, final_stats, deck,
-            deck_limit_breaks, talent_level, final_skill_ids,
-            trained_chara_id, share_scope, has_turn_log, turn_count, completed_at
-        )
-        SELECT 'run-' || n, n, 5, 'manual', 'global', 'completed',
-               '{"blue_stars":3,"pink_stars":2}'::jsonb, 10000 + n * 100, 'public',
-               'share-' || n, 101101,
-               jsonb_build_object('speed', 1200, 'stamina', 900, 'power', 1000, 'guts', 500, 'wit', 800),
-               '[30028, 30037]'::jsonb, ARRAY[4, 3]::smallint[], 5, ARRAY[100011],
-               42, 'full_replay', TRUE, 72, '2026-12-05T00:00:00Z'::timestamptz
-        FROM generate_series(1, 10) n;
         INSERT INTO careers (
             run_id, account_id, scenario_id, run_mode, region, status,
             rank_score, visibility, share_id, card_id,
@@ -522,60 +471,63 @@ fn newTablesProduceIdenticalSnapshotsAsLegacyTables() -> Result<()> {
         INSERT INTO veteran_characters
             SELECT n, 42, 101101, 5, 10000 + n * 100, '[{"skill_id":100011}]'::jsonb
             FROM generate_series(1, 10) n;
-        INSERT INTO race_replays
-            SELECT n, 'cm', 9, jsonb_build_object('won', n <= 6)
-            FROM generate_series(1, 10) n;
         INSERT INTO races
             SELECT n, 'cm', 9, TRUE, (n <= 6)
             FROM generate_series(1, 10) n;
     "#)?;
 
-    publishWithTables(&mut tx, true, false)?;
-    let legacy_training = snapshot(&mut tx, "training-v1")?;
-    let legacy_log_scores = snapshot(&mut tx, "log-scores-v1")?;
-    let legacy_cm_scores = snapshot(&mut tx, "cm-scores-v1")?;
-    let legacy_benchmarks = snapshot(&mut tx, "training-benchmarks-v1:global:manual")?;
-    let legacy_events = snapshot(&mut tx, "competition-events-v1")?;
-    let legacy_best_runs: Vec<(String, String, i32, i32, i64, i64, Value, Value)> = tx
-        .query(
-            "SELECT scope_region, run_mode, scope_scenario_id, account_id, position, score, final_stats, deck
-             FROM companion_public_best_runs
-             ORDER BY scope_region, run_mode, scope_scenario_id, account_id",
-            &[],
-        )?
-        .into_iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6), r.get(7)))
-        .collect();
+    let log_stats = publish(&mut tx, true)?;
+    assert!(log_stats.ran);
+    assert_eq!(log_stats.scenarios, 1);
+    assert_eq!(log_stats.locked, 10);
 
-    tx.batch_execute("DELETE FROM community_stat_snapshots; DELETE FROM companion_public_best_runs; UPDATE training_runs SET historical_log_score = NULL, historical_log_score_runs = NULL, current_log_score = NULL, log_score_locked_at = NULL;")?;
+    let training = snapshot(&mut tx, "training-v1")?;
+    assert_eq!(training["community"][0]["metric"], "blue");
+    assert_eq!(training["community"][0]["hits"], 10);
+    assert_eq!(training["community"][1]["metric"], "pink");
+    assert_eq!(training["community"][1]["hits"], 0);
 
-    publishWithTables(&mut tx, true, true)?;
-    assert_eq!(snapshot(&mut tx, "training-v1")?, legacy_training);
-    assert_eq!(snapshot(&mut tx, "cm-scores-v1")?, legacy_cm_scores);
+    let log_scores = snapshot(&mut tx, "log-scores-v1")?;
+    assert_eq!(log_scores["scenarios"][0]["scenario_id"], 5);
+    assert_eq!(log_scores["scenarios"][0]["sample_runs"], 10);
+
+    let cm_scores = snapshot(&mut tx, "cm-scores-v1")?;
+    assert_eq!(cm_scores["events"][0]["region"], "global");
+    assert_eq!(cm_scores["events"][0]["event"], 9);
+    assert_eq!(cm_scores["events"][0]["sample_trainers"], 10);
+
+    let benchmarks = snapshot(&mut tx, "training-benchmarks-v1:global:manual")?;
+    assert_eq!(benchmarks[0]["stat_samples"], 10);
+    assert_eq!(benchmarks[0]["median_stats"], 4400);
+    assert_eq!(benchmarks[0]["effective_sp_samples"], 10);
+
+    let events = snapshot(&mut tx, "competition-events-v1")?;
+    assert_eq!(events["cm"]["global"], json!([9]));
+
+    let best_runs = tx.query(
+        "SELECT account_id, final_stats, deck, historical_log_score, historical_log_score_runs, current_log_score, log_score_locked_at IS NOT NULL
+         FROM companion_public_best_runs
+         WHERE scope_region = 'global' AND run_mode = 'manual' AND scope_scenario_id = 5
+         ORDER BY account_id",
+        &[],
+    )?;
+    assert_eq!(best_runs.len(), 10);
     assert_eq!(
-        snapshot(&mut tx, "training-benchmarks-v1:global:manual")?,
-        legacy_benchmarks
+        best_runs[0].get::<_, Value>(1),
+        json!({"speed": 1200, "stamina": 900, "power": 1000, "guts": 500, "wit": 800})
     );
-    assert_eq!(snapshot(&mut tx, "competition-events-v1")?, legacy_events);
+    assert_eq!(best_runs[0].get::<_, Value>(2), json!([30028, 30037]));
+    assert!(best_runs[0].get::<_, Option<i16>>(3).is_some());
+    assert_eq!(best_runs[0].get::<_, Option<i32>>(4), Some(10));
     assert_eq!(
-        snapshot(&mut tx, "log-scores-v1")?["scenarios"],
-        legacy_log_scores["scenarios"]
+        best_runs[0].get::<_, Option<i16>>(5),
+        best_runs[0].get::<_, Option<i16>>(3)
     );
-    let new_best_runs: Vec<(String, String, i32, i32, i64, i64, Value, Value)> = tx
-        .query(
-            "SELECT scope_region, run_mode, scope_scenario_id, account_id, position, score, final_stats, deck
-             FROM companion_public_best_runs
-             ORDER BY scope_region, run_mode, scope_scenario_id, account_id",
-            &[],
-        )?
-        .into_iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6), r.get(7)))
-        .collect();
-    assert_eq!(new_best_runs, legacy_best_runs);
+    assert!(best_runs[0].get::<_, bool>(6));
 
     let locked_count: i64 = tx
         .query_one(
-            "SELECT COUNT(*) FROM training_runs WHERE log_score_locked_at IS NOT NULL",
+            "SELECT COUNT(*) FROM careers WHERE log_score_locked_at IS NOT NULL AND historical_log_score IS NOT NULL AND current_log_score IS NOT NULL",
             &[],
         )?
         .get(0);

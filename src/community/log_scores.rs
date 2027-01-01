@@ -92,7 +92,7 @@ fn hasLogScoreColumns(tx: &mut Transaction<'_>) -> Result<bool> {
         "SELECT COUNT(*) = 5
          FROM pg_attribute a
          JOIN pg_class c ON c.oid = a.attrelid
-         WHERE c.oid = to_regclass('training_runs')
+         WHERE c.oid = to_regclass('careers')
            AND a.attnum > 0
            AND NOT a.attisdropped
            AND a.attname = ANY(ARRAY[
@@ -107,31 +107,12 @@ fn hasLogScoreColumns(tx: &mut Transaction<'_>) -> Result<bool> {
     Ok(row.get(0))
 }
 
-#[allow(dead_code)]
 pub(super) fn publishAndLockIfDue(
     tx: &mut Transaction<'_>,
     min_trainers: i64,
     force: bool,
     now: DateTime<Utc>,
     freeze_utc_hour: u32,
-) -> Result<DailyLogScoreStats> {
-    publishAndLockIfDueWithTables(
-        tx,
-        min_trainers,
-        force,
-        now,
-        freeze_utc_hour,
-        umamoe_statistics_generator::readNewStatisticsTables(),
-    )
-}
-
-pub(super) fn publishAndLockIfDueWithTables(
-    tx: &mut Transaction<'_>,
-    min_trainers: i64,
-    force: bool,
-    now: DateTime<Utc>,
-    freeze_utc_hour: u32,
-    use_new_tables: bool,
 ) -> Result<DailyLogScoreStats> {
     let study_date = dailyStudyDate(now, freeze_utc_hour);
     if !force && !shouldRunDailyLogScores(tx, study_date)? {
@@ -143,53 +124,22 @@ pub(super) fn publishAndLockIfDueWithTables(
         return Ok(DailyLogScoreStats::default());
     }
 
-    publishAndLockForDateWithTables(
-        tx,
-        min_trainers,
-        study_date,
-        now,
-        freeze_utc_hour,
-        use_new_tables,
-    )
+    publishAndLockForDate(tx, min_trainers, study_date, now, freeze_utc_hour)
 }
 
-#[allow(dead_code)]
-pub(super) fn publishAndLockForDate(
+fn publishAndLockForDate(
     tx: &mut Transaction<'_>,
     min_trainers: i64,
     study_date: NaiveDate,
     now: DateTime<Utc>,
     freeze_utc_hour: u32,
-) -> Result<DailyLogScoreStats> {
-    publishAndLockForDateWithTables(
-        tx,
-        min_trainers,
-        study_date,
-        now,
-        freeze_utc_hour,
-        umamoe_statistics_generator::readNewStatisticsTables(),
-    )
-}
-
-pub(super) fn publishAndLockForDateWithTables(
-    tx: &mut Transaction<'_>,
-    min_trainers: i64,
-    study_date: NaiveDate,
-    now: DateTime<Utc>,
-    freeze_utc_hour: u32,
-    use_new_tables: bool,
 ) -> Result<DailyLogScoreStats> {
     let study_date_str = study_date.format("%Y-%m-%d").to_string();
     let now_iso = now.to_rfc3339();
     let freeze_hour_i32 = freeze_utc_hour as i32;
-    let log_scores_sql = if use_new_tables {
-        include_str!("log-scores-careers.sql")
-    } else {
-        include_str!("log-scores.sql")
-    };
     let scenario_rows = tx
         .query(
-            log_scores_sql,
+            include_str!("log-scores.sql"),
             &[&min_trainers, &study_date_str, &now_iso, &freeze_hour_i32],
         )
         .context("aggregating daily shared training log scores")?;
@@ -205,15 +155,10 @@ pub(super) fn publishAndLockForDateWithTables(
         return Ok(stats);
     }
 
-    let candidates_sql = if use_new_tables {
+    let candidates_sql =
         "SELECT run_id::text, rank_score::bigint, current_log_score, (log_score_locked_at IS NULL)
          FROM careers
-         WHERE status = 'completed' AND rank_score > 0 AND scenario_id = $1"
-    } else {
-        "SELECT run_id::text, rank_score, current_log_score, (log_score_locked_at IS NULL)
-         FROM training_runs
-         WHERE status = 'completed' AND rank_score > 0 AND scenario_id = $1"
-    };
+         WHERE status = 'completed' AND rank_score > 0 AND scenario_id = $1";
 
     for scenario_row in scenario_rows {
         let scenario_id: i32 = scenario_row.get(0);
@@ -228,9 +173,9 @@ pub(super) fn publishAndLockForDateWithTables(
             continue;
         }
 
-        let candidates = tx.query(candidates_sql, &[&scenario_id]).with_context(|| {
-            format!("scanning completed training runs for scenario {scenario_id}")
-        })?;
+        let candidates = tx
+            .query(candidates_sql, &[&scenario_id])
+            .with_context(|| format!("scanning completed careers for scenario {scenario_id}"))?;
 
         let mut run_ids: Vec<String> = Vec::new();
         let mut new_scores: Vec<i16> = Vec::new();
@@ -263,7 +208,7 @@ pub(super) fn publishAndLockForDateWithTables(
             .zip(new_scores.chunks(UPDATE_CHUNK_SIZE))
         {
             tx.execute(
-                "UPDATE training_runs r
+                "UPDATE careers r
                  SET historical_log_score = COALESCE(r.historical_log_score, v.score),
                      historical_log_score_runs = COALESCE(r.historical_log_score_runs, $3),
                      log_score_locked_at = COALESCE(r.log_score_locked_at, ($4::text)::timestamptz),

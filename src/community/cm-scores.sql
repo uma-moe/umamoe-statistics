@@ -3,11 +3,11 @@ WITH replay_regions AS (
            CASE WHEN COUNT(*) = 1 THEN MIN(server.region)::varchar(16) END AS region
     FROM (
         SELECT DISTINCT account_id
-        FROM race_replays
+        FROM races
         WHERE race_kind IN ('cm', 'champions_meeting')
           AND cm_id IS NOT NULL AND cm_id > 0
-          AND owner_overview IS NOT NULL
-          AND owner_overview ? 'won'
+          AND has_overview
+          AND won IS NOT NULL
     ) rr
     CROSS JOIN (VALUES ('global'), ('jp')) AS server(region)
     WHERE EXISTS (
@@ -17,8 +17,8 @@ WITH replay_regions AS (
         SELECT 1 FROM trainer_loh_results l
         WHERE l.account_id = rr.account_id AND l.region = server.region
     ) OR EXISTS (
-        SELECT 1 FROM training_runs tr
-        WHERE tr.account_id = rr.account_id AND tr.region = server.region
+        SELECT 1 FROM careers c
+        WHERE c.account_id = rr.account_id AND c.region = server.region
     ) OR EXISTS (
         SELECT 1 FROM trainer_play_rewards pr
         WHERE pr.account_id = rr.account_id AND pr.region = server.region
@@ -43,15 +43,15 @@ WITH replay_regions AS (
 ), replay_standings AS (
     SELECT COALESCE(rr.region, 'global') AS region, r.cm_id AS event,
            ''::text AS league,
-           COUNT(*) FILTER (WHERE r.owner_overview->>'won' = 'true')::double precision AS wins,
-           COUNT(*) FILTER (WHERE r.owner_overview->>'won' IN ('true', 'false'))::double precision AS races
-    FROM race_replays r
+           COUNT(*) FILTER (WHERE r.won IS TRUE)::double precision AS wins,
+           COUNT(*) FILTER (WHERE r.won IS NOT NULL)::double precision AS races
+    FROM races r
     LEFT JOIN replay_regions rr ON rr.account_id = r.account_id
     LEFT JOIN companion_sync_prefs prefs ON prefs.account_id = r.account_id
     WHERE r.race_kind IN ('cm', 'champions_meeting')
       AND r.cm_id IS NOT NULL AND r.cm_id > 0
-      AND r.owner_overview IS NOT NULL
-      AND r.owner_overview ? 'won'
+      AND r.has_overview
+      AND r.won IS NOT NULL
       AND EXISTS (
           SELECT 1 FROM linked_accounts linked
           WHERE linked.account_id = r.account_id AND linked.verification_status = 'verified'
@@ -62,7 +62,7 @@ WITH replay_regions AS (
           WHERE t.account_id = r.account_id AND t.cm_id = r.cm_id
       )
     GROUP BY COALESCE(rr.region, 'global'), r.cm_id, r.account_id
-    HAVING COUNT(*) FILTER (WHERE r.owner_overview->>'won' IN ('true', 'false')) BETWEEN 1 AND 81
+    HAVING COUNT(*) FILTER (WHERE r.won IS NOT NULL) BETWEEN 1 AND 81
 ), standings AS (
     SELECT region, event, league, wins, races FROM result_standings
     UNION ALL
